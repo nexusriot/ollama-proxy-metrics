@@ -281,6 +281,7 @@ export function RequestsTable({
                           <div><span style={{ color: 'var(--muted)' }}>Throughput </span>{tokensPerSec(r) > 0 ? `${tokensPerSec(r).toFixed(1)} tok/s` : '—'}</div>
                           <div><span style={{ color: 'var(--muted)' }}>Cost </span>{r.cost > 0 ? fmtCost(r.cost, currency) : '—'}</div>
                           <div><span style={{ color: 'var(--muted)' }}>Session </span><span className="mono" style={{ fontSize: 11 }}>{r.session_id || '—'}</span></div>
+                          <div><span style={{ color: 'var(--muted)' }}>API key </span><span className="mono" style={{ fontSize: 11 }}>{r.api_key || '—'}</span></div>
                           <div><span style={{ color: 'var(--muted)' }}>Tokens </span>{r.tokens_estimated ? 'estimated from text' : 'reported by the model'}</div>
                           <div><span style={{ color: 'var(--muted)' }}>Cache </span>{r.cached ? 'served from cache' : 'generated upstream'}</div>
                           <div style={{ gridColumn: '1 / -1' }}><span style={{ color: 'var(--muted)' }}>User-Agent </span>{r.user_agent || '—'}</div>

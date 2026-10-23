@@ -20,8 +20,9 @@ type Limiter struct {
 	window time.Duration
 	now    nowFunc
 
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu        sync.Mutex
+	buckets   map[string]*bucket
+	lastSweep time.Time
 }
 
 type bucket struct {
@@ -48,16 +49,37 @@ func (l *Limiter) Allow(key string) bool {
 	if !l.Enabled() {
 		return true
 	}
+	return l.AllowLimit(key, l.limit)
+}
+
+// AllowLimit is Allow with a per-call limit, for callers whose keys each carry
+// their own ceiling (API keys). It works even when the limiter's own limit is
+// 0; a limit <= 0 here always allows.
+func (l *Limiter) AllowLimit(key string, limit int) bool {
+	if l == nil || limit <= 0 {
+		return true
+	}
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// Keys are client-chosen (X-Session-ID), so expired buckets must be dropped
+	// or the map grows without bound. One sweep per window keeps it amortized.
+	if now.Sub(l.lastSweep) >= l.window {
+		for k, b := range l.buckets {
+			if now.Sub(b.windowStart) >= l.window {
+				delete(l.buckets, k)
+			}
+		}
+		l.lastSweep = now
+	}
 
 	b, ok := l.buckets[key]
 	if !ok || now.Sub(b.windowStart) >= l.window {
 		l.buckets[key] = &bucket{windowStart: now, count: 1}
 		return true
 	}
-	if b.count >= l.limit {
+	if b.count >= limit {
 		return false
 	}
 	b.count++

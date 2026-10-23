@@ -672,3 +672,40 @@ func TestForward_KeepsA404NoUpstreamCanServe(t *testing.T) {
 		t.Fatalf("status = %d, want the 404 passed through", rr.Code)
 	}
 }
+
+// TestForward_ClientCancelDoesNotTripCircuit pins that a client hanging up while
+// a non-stream generation is still running is recorded as 499 and is not booked
+// as an upstream failure: otherwise a few impatient clients open the circuit on
+// a perfectly healthy node.
+func TestForward_ClientCancelDoesNotTripCircuit(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(slow.Close)
+	t.Cleanup(func() { close(release) })
+
+	pool := upstream.New(upstream.Options{
+		URLs:             []*url.URL{mustURL(t, slow.URL)},
+		FailureThreshold: 1,
+	})
+	h := newHandlerOpts(t, Options{Pool: pool})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/generate",
+		strings.NewReader(`{"model":"m","stream":false}`)).WithContext(ctx)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	for _, s := range pool.Snapshot() {
+		if s.Failures != 0 || s.CircuitOpen {
+			t.Fatalf("upstream state = %+v, want no failure booked for a client cancel", s)
+		}
+	}
+	if row := lastRow(t, h); row.StatusCode != StatusClientClosed {
+		t.Errorf("recorded status = %d, want %d", row.StatusCode, StatusClientClosed)
+	}
+}

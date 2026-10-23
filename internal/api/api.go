@@ -8,11 +8,14 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/nexusriot/ollama-proxy-metrics/internal/adminauth"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/budget"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/db"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/events"
+	"github.com/nexusriot/ollama-proxy-metrics/internal/keys"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/pricing"
 )
 
@@ -25,6 +28,11 @@ type Handler struct {
 	prices  *pricing.Table
 	events  *events.Broker
 	budgets *budget.Tracker
+	auth    *adminauth.Auth
+	keys    *keys.Registry
+	keyUse  *budget.Tracker
+	origins map[string]struct{}
+	csrf    *http.CrossOriginProtection
 }
 
 // Options configures an API Handler. Only Store is required; a nil Prices
@@ -35,6 +43,16 @@ type Options struct {
 	Prices  *pricing.Table
 	Events  *events.Broker
 	Budgets *budget.Tracker
+	// CORSOrigins are the cross-origin dashboards allowed to call the API (e.g.
+	// "http://localhost:5173"). Empty means same-origin only, which is all the
+	// bundled dashboard needs: nginx and the Vite dev server both proxy it.
+	CORSOrigins []string
+	// Auth guards every route except session/login/logout. Nil leaves the API
+	// open, as it was before admin authentication existed.
+	Auth *adminauth.Auth
+	// Keys and KeyUsage back the /keys report. Both optional.
+	Keys     *keys.Registry
+	KeyUsage *budget.Tracker
 }
 
 // New creates a new API Handler from opts.
@@ -42,41 +60,81 @@ func New(opts Options) *Handler {
 	if opts.Prices == nil {
 		opts.Prices = pricing.Empty()
 	}
-	return &Handler{
+	h := &Handler{
 		store:   opts.Store,
 		prices:  opts.Prices,
 		events:  opts.Events,
 		budgets: opts.Budgets,
+		auth:    opts.Auth,
+		keys:    opts.Keys,
+		keyUse:  opts.KeyUsage,
+		origins: map[string]struct{}{},
+		csrf:    http.NewCrossOriginProtection(),
 	}
+	for _, o := range opts.CORSOrigins {
+		o = strings.TrimRight(strings.TrimSpace(o), "/")
+		if o == "" {
+			continue
+		}
+		h.origins[o] = struct{}{}
+		// A malformed origin only fails to match; it must not stop startup.
+		_ = h.csrf.AddTrustedOrigin(o)
+	}
+	return h
 }
 
 // Register mounts all API routes under mux at the given prefix (e.g. "/admin/api").
 func (h *Handler) Register(mux *http.ServeMux, prefix string) {
-	mux.HandleFunc(prefix+"/summary", corsMiddleware(h.handleSummary))
-	mux.HandleFunc(prefix+"/requests", corsMiddleware(h.handleRequests))
-	mux.HandleFunc(prefix+"/daily", corsMiddleware(h.handleDaily))
-	mux.HandleFunc(prefix+"/sessions", corsMiddleware(h.handleSessions))
-	mux.HandleFunc(prefix+"/models", corsMiddleware(h.handleModels))
-	mux.HandleFunc(prefix+"/model-stats", corsMiddleware(h.handleModelStats))
-	mux.HandleFunc(prefix+"/status-counts", corsMiddleware(h.handleStatusCounts))
-	mux.HandleFunc(prefix+"/budgets", corsMiddleware(h.handleBudgets))
-	mux.HandleFunc(prefix+"/pricing", corsMiddleware(h.handlePricing))
-	mux.HandleFunc(prefix+"/export", corsMiddleware(h.handleExport))
-	mux.HandleFunc(prefix+"/cleanup", corsMiddleware(h.handleCleanup))
-	mux.HandleFunc(prefix+"/stream", corsMiddleware(h.handleStream))
+	// Login state is always reachable: the dashboard needs it to decide whether
+	// to show its login form.
+	mux.HandleFunc(prefix+"/session", h.cors(h.auth.HandleSession))
+	mux.HandleFunc(prefix+"/login", h.cors(h.auth.HandleLogin))
+	mux.HandleFunc(prefix+"/logout", h.cors(h.auth.HandleLogout))
+
+	for path, fn := range map[string]http.HandlerFunc{
+		"/summary":       h.handleSummary,
+		"/requests":      h.handleRequests,
+		"/daily":         h.handleDaily,
+		"/sessions":      h.handleSessions,
+		"/models":        h.handleModels,
+		"/model-stats":   h.handleModelStats,
+		"/status-counts": h.handleStatusCounts,
+		"/budgets":       h.handleBudgets,
+		"/keys":          h.handleKeys,
+		"/pricing":       h.handlePricing,
+		"/export":        h.handleExport,
+		"/cleanup":       h.handleCleanup,
+		"/stream":        h.handleStream,
+	} {
+		mux.HandleFunc(prefix+path, h.cors(h.auth.Require(fn)))
+	}
 }
 
-// corsMiddleware adds CORS headers to support the React dev-server.
-func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
+// cors adds CORS headers for the configured dashboard origins and refuses
+// cross-site state-changing requests.
+//
+// The API serves every captured prompt and response, and /cleanup wipes the
+// database, so neither may be reachable from an arbitrary web page the operator
+// happens to visit. A wildcard Access-Control-Allow-Origin would let any site
+// read the data with fetch(), and a plain cross-site form POST needs no CORS at
+// all — hence the CrossOriginProtection check (Sec-Fetch-Site / Origin) on top.
+// Non-browser clients such as curl send neither header and are unaffected.
+func (h *Handler) cors(next http.HandlerFunc) http.HandlerFunc {
+	protected := h.csrf.Handler(next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			w.Header().Add("Vary", "Origin")
+			if _, ok := h.origins[origin]; ok {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			}
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		next(w, r)
+		protected.ServeHTTP(w, r)
 	}
 }
 
@@ -259,6 +317,39 @@ func (h *Handler) handleBudgets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// keyReport is one API key's limits alongside today's usage. The secret is never
+// included.
+type keyReport struct {
+	keys.Info
+	Usage budget.Usage `json:"usage"`
+}
+
+type keysResponse struct {
+	Enabled    bool        `json:"enabled"`
+	RequireKey bool        `json:"require_key"`
+	Day        string      `json:"day"`
+	Keys       []keyReport `json:"keys"`
+}
+
+func (h *Handler) handleKeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "GET only")
+		return
+	}
+	set := h.keys.Current()
+	day, usage := h.keyUse.Snapshot()
+	resp := keysResponse{
+		Enabled:    set.Enabled(),
+		RequireKey: set.RequireKey(),
+		Day:        day,
+		Keys:       []keyReport{},
+	}
+	for _, info := range set.Infos() {
+		resp.Keys = append(resp.Keys, keyReport{Info: info, Usage: usage[info.Name]})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (h *Handler) handlePricing(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "GET only")
@@ -310,6 +401,7 @@ func (h *Handler) handleExport(w http.ResponseWriter, r *http.Request) {
 		"stream", "status_code", "duration_ms", "ttft_ms", "request_bytes",
 		"response_bytes", "prompt_tokens", "completion_tokens", "total_tokens",
 		"cost", "tokens_estimated", "cached", "error_message", "client_ip", "user_agent",
+		"api_key",
 	})
 	for _, r := range rows {
 		_ = cw.Write([]string{
@@ -321,7 +413,7 @@ func (h *Handler) handleExport(w http.ResponseWriter, r *http.Request) {
 			strconv.FormatInt(r.CompletionTokens, 10), strconv.FormatInt(r.TotalTokens, 10),
 			strconv.FormatFloat(r.Cost, 'f', -1, 64),
 			strconv.FormatBool(r.TokensEstimated), strconv.FormatBool(r.Cached),
-			r.ErrorMessage, r.ClientIP, r.UserAgent,
+			r.ErrorMessage, r.ClientIP, r.UserAgent, r.APIKey,
 		})
 	}
 }
@@ -375,12 +467,13 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // requestFilter builds a db.RequestFilter from the query parameters shared by
-// the requests and export endpoints (model, session, q, since, until, status,
-// errors).
+// the requests and export endpoints (model, session, key, q, since, until,
+// status, errors).
 func requestFilter(q url.Values) db.RequestFilter {
 	return db.RequestFilter{
 		Model:      q.Get("model"),
 		Session:    q.Get("session"),
+		APIKey:     q.Get("key"),
 		Query:      q.Get("q"),
 		Since:      q.Get("since"),
 		Until:      q.Get("until"),

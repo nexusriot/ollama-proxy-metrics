@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -237,25 +238,45 @@ func TestServeHTTP_UpstreamUnavailable_Returns502(t *testing.T) {
 func TestExtractSessionID_UsesHeader(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("X-Session-ID", "my-session")
-	if got := extractSessionID(req); got != "my-session" {
+	if got := extractSessionID(req, "10.0.0.1"); got != "my-session" {
 		t.Errorf("expected 'my-session', got %q", got)
 	}
 }
 
 func TestExtractSessionID_FallsBackToIP(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "192.168.1.1:54321"
-	sid := extractSessionID(req)
-	if sid != "192.168.1.1" {
+	if sid := extractSessionID(req, "192.168.1.1"); sid != "192.168.1.1" {
 		t.Errorf("expected client IP fallback '192.168.1.1', got %q", sid)
 	}
 }
 
-func TestExtractClientIP_XForwardedFor(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Forwarded-For", "10.0.0.1, 172.16.0.1")
-	if got := extractClientIP(req); got != "10.0.0.1" {
-		t.Errorf("expected '10.0.0.1', got %q", got)
+func TestExtractClientIP(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")}
+	cases := []struct {
+		name, remote, xff, realIP, want string
+	}{
+		{"no proxy headers", "192.168.1.1:54321", "", "", "192.168.1.1"},
+		{"untrusted peer cannot spoof XFF", "192.168.1.1:54321", "6.6.6.6", "", "192.168.1.1"},
+		{"untrusted peer cannot spoof X-Real-IP", "192.168.1.1:54321", "", "6.6.6.6", "192.168.1.1"},
+		{"trusted proxy XFF", "10.9.0.5:80", "203.0.113.7", "", "203.0.113.7"},
+		{"prepended fake hop is ignored", "10.9.0.5:80", "6.6.6.6, 203.0.113.7", "", "203.0.113.7"},
+		{"trusted hops are skipped", "10.9.0.5:80", "203.0.113.7, 10.9.0.9", "", "203.0.113.7"},
+		{"trusted proxy X-Real-IP", "10.9.0.5:80", "", "203.0.113.8", "203.0.113.8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remote
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.realIP != "" {
+				req.Header.Set("X-Real-IP", tc.realIP)
+			}
+			if got := extractClientIP(req, trusted); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

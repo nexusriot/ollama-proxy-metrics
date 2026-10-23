@@ -44,7 +44,8 @@ compose file also ships a **commented-out `ollama` service** you can opt into.
 
 | Port  | Service    | Exposed by       | What it serves                                     |
 |-------|------------|------------------|----------------------------------------------------|
-| 8080  | proxy      | host ↔ container | Reverse proxy (`/api/*`, `/v1/*`), `/metrics`, `/healthz`, `/readyz`, REST API (`/admin/api/*`) |
+| 8080  | proxy      | host ↔ container | Reverse proxy (`/api/*`, `/v1/*`), `/healthz`, `/readyz` |
+| 9091  | proxy      | compose network only | Admin listener (`ADMIN_LISTEN_ADDR`): REST API (`/admin/api/*`), `/metrics` — reached through the dashboard's nginx and by Prometheus, not published to the host |
 | 3000  | frontend   | host ↔ container | React metrics dashboard (nginx)                    |
 | 11434 | ollama     | host ↔ container | Ollama HTTP API — **external by default**; bundled service is commented out in `docker-compose.yml` (opt-in) |
 | 9090  | prometheus | host ↔ container | Prometheus UI — opt-in (`--profile monitoring`)    |
@@ -263,8 +264,6 @@ curl -s http://localhost:8080/v1/chat/completions \
 ### Check proxy is up
 
 ```bash
-curl http://localhost:8080/          # info page
-curl http://localhost:8080/metrics   # Prometheus metrics
 curl http://localhost:8080/healthz   # liveness (always 200 if running)
 curl http://localhost:8080/readyz    # readiness (200 if an upstream answers)
 ```
@@ -326,7 +325,9 @@ confirmation prompt).
 
 ## REST API
 
-All endpoints return JSON. CORS `*` is enabled for local development.
+All endpoints return JSON. The API is same-origin by default (the bundled dashboard
+reaches it through nginx or the Vite dev proxy); set `ADMIN_CORS_ORIGINS` to allow
+another dashboard origin. Cross-site `POST`s (e.g. a forged `cleanup`) are refused.
 
 | Method | Path                  | Description                          |
 |--------|-----------------------|--------------------------------------|
@@ -343,9 +344,13 @@ All endpoints return JSON. CORS `*` is enabled for local development.
 | GET    | `/admin/api/stream`   | Server-Sent Events stream of new requests (live tail) |
 | POST   | `/admin/api/cleanup`  | **Delete all** recorded requests (`DELETE` + `VACUUM`) |
 
-> ⚠️ `cleanup` is destructive and unauthenticated. The whole `/admin/api/*`
-> surface has no auth and sends `Access-Control-Allow-Origin: *`, so only expose
-> the proxy on trusted networks. See [DESIGN.md](DESIGN.md#11-security--privacy).
+Also: `GET /admin/api/keys` (API keys, their limits and today's usage — never the
+secrets), and `GET /admin/api/session`, `POST /admin/api/login`, `POST /admin/api/logout`
+for the dashboard sign-in (see [Admin authentication](#admin-authentication)).
+
+> ⚠️ Unless `ADMIN_TOKEN` is set the admin API is unauthenticated, and `cleanup`
+> deletes everything. Set a token, or keep the admin listener off untrusted
+> networks. See [DESIGN.md](DESIGN.md#11-security--privacy).
 
 ### Query parameters
 
@@ -451,7 +456,8 @@ ollama_proxy_cache_saved_tokens_total{endpoint,model}        # tokens not regene
 ollama_proxy_cache_entries / ollama_proxy_cache_bytes        # only when the cache is on
 ollama_proxy_upstream_up{upstream}                           # 1 = answered its last poll
 ollama_proxy_upstream_requests_total{upstream,status}
-ollama_proxy_upstream_retries_total{reason}                  # transport|status_5xx|model_not_found
+ollama_proxy_upstream_retries_total{reason}                  # transport|timeout|status_5xx|model_not_found
+ollama_proxy_upstream_timeouts_total{upstream,phase}         # headers|body|total
 ```
 
 Estimated tokens are deliberately **kept out of** `prompt_tokens_total` and
@@ -516,6 +522,13 @@ All flags have environment variable equivalents:
 | `-static`      | `STATIC_DIR`      | `` (empty = info page)   | Serve a prebuilt frontend from Go             |
 | `-pricing`     | `PRICING_PATH`    | `` (empty = no cost)     | JSON pricing table for cost estimation        |
 | `-rate-limit`  | `RATE_LIMIT_RPM`  | `0`                      | Max requests per session per minute (0 = off) |
+| `-admin-listen` | `ADMIN_LISTEN_ADDR` | `` (share `-listen`) | Separate address for `/admin/api`, `/metrics` and the static UI |
+| `-admin-token` | `ADMIN_TOKEN`      | `` (no auth)           | Token for the admin API (Bearer header or dashboard sign-in); ≥16 chars |
+| `-admin-session-ttl` | `ADMIN_SESSION_TTL` | `168h`         | How long a dashboard sign-in lasts |
+| `-metrics-auth` | `METRICS_AUTH`    | `false`                  | Require the admin token on `/metrics` too |
+| `-keys`        | `KEYS_PATH`       | `` (no keys)             | API keys file; reloaded on `SIGHUP` |
+| `-trusted-proxies` | `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | IPs/CIDRs whose `X-Forwarded-For`/`X-Real-IP` are believed |
+| `-admin-cors-origins` | `ADMIN_CORS_ORIGINS` | `` (same-origin)  | Extra dashboard origins allowed to call `/admin/api` |
 | `-log-max-mb`  | `LOG_MAX_MB`      | `50`                     | Rotate the log past this size (0 = no rotation) |
 | `-log-backups` | `LOG_MAX_BACKUPS` | `5`                      | Rotated log files to retain                   |
 | `-max-body-mb` | `MAX_BODY_MB`     | `32`                     | Reject request bodies larger than this (0 = no cap) |
@@ -531,6 +544,8 @@ All flags have environment variable equivalents:
 | `-inject-usage` | `INJECT_USAGE`   | `true`                   | Ask OpenAI-compatible streams to report usage |
 | `-estimate-tokens` | `ESTIMATE_TOKENS` | `false`             | Estimate tokens from text when none are reported |
 | `-retry-5xx`   | `RETRY_5XX`       | `true`                   | Retry a 5xx response on the next upstream     |
+| `-upstream-idle-timeout` | `UPSTREAM_IDLE_TIMEOUT` | `5m`       | Abort after this long without a byte from the upstream (0 = off) |
+| `-upstream-timeout` | `UPSTREAM_TIMEOUT` | `0` (off)            | Hard cap on one upstream exchange             |
 | `-upstream-poll` | `UPSTREAM_POLL` | `30s`                    | Model-inventory poll interval (0 = no routing) |
 | `-circuit-failures` | `CIRCUIT_FAILURES` | `3`               | Consecutive failures before an upstream is skipped |
 | `-circuit-cooldown` | `CIRCUIT_COOLDOWN` | `30s`             | How long a failing upstream is skipped        |
@@ -580,6 +595,17 @@ On top of that:
 - **Transport errors** fail over to the next candidate (as before).
 - **5xx responses** are retried on the next candidate (`RETRY_5XX=false` to opt out).
 - **404s** are retried when the inventory says another node serves that model.
+- **Stalled upstreams** time out. `UPSTREAM_IDLE_TIMEOUT` (default `5m`) aborts an
+  exchange after that long without a single byte; it resets on every chunk, so slow
+  but live streams are never cut. For streaming requests it also bounds the wait
+  for the first byte (model load + prompt processing). A non-stream generation
+  sends nothing until it finishes, so only `UPSTREAM_TIMEOUT` (a hard end-to-end
+  cap, off by default) bounds that wait — set it if you use `stream:false` and
+  want a ceiling. A timeout before any byte fails over to the next upstream, or
+  answers `504`; one mid-stream ends the stream and records the error.
+  `/api/pull`, `/api/create` and the other model-management endpoints are exempt.
+  This also frees the request's `MAX_CONCURRENT` slot, which a stalled upstream
+  used to hold forever.
 - **Repeated failures** open a circuit: after `CIRCUIT_FAILURES` consecutive
   failures an upstream is skipped for `CIRCUIT_COOLDOWN`, then tried again.
 
@@ -604,7 +630,8 @@ Queue behaviour is visible as `ollama_proxy_queue_wait_seconds`,
 ## Response cache
 
 `CACHE_TTL` turns on an in-memory LRU cache for **non-streaming** requests, keyed
-on the endpoint, method and exact request body:
+on the endpoint, method, query string, `Authorization`/`Cookie` headers and exact
+request body (so callers with different credentials never share an entry):
 
 ```bash
 CACHE_TTL=10m CACHE_MAX_MB=128
@@ -683,6 +710,67 @@ requests up to `SHUTDOWN_GRACE` (default 30s) to finish — long generations and
 open streams complete instead of being cut off — then closes the database and
 flushes the log file.
 
+## API keys
+
+Point `KEYS_PATH` at a JSON file (see [`keys.example.json`](keys.example.json)) to
+issue keys. Clients send one as `Authorization: Bearer <key>` (what OpenAI SDKs
+already do with `api_key=`) or `X-API-Key: <key>`.
+
+```json
+{
+  "require_key": true,
+  "keys": [
+    {"name": "alice", "key_sha256": "<sha256 hex>", "rpm": 60,
+     "tokens_per_day": 200000, "cost_per_day": 1.5, "models": ["llama3", "qwen3*"]},
+    {"name": "ops", "key": "<at least 16 chars>", "manage": true}
+  ]
+}
+```
+
+| Field            | Meaning |
+|------------------|---------|
+| `name`           | Who the key belongs to; recorded as `api_key` on every request (never the secret) |
+| `key` / `key_sha256` | The secret, in plaintext or as its SHA-256 hex (`printf %s "$KEY" \| sha256sum`) |
+| `rpm`            | Requests per minute for this key (0 = unlimited) |
+| `tokens_per_day`, `cost_per_day` | Daily (UTC) ceilings; seeded from SQLite on restart |
+| `models`         | Allowlist; exact names (`llama3` also matches `llama3:latest`) or `prefix*` |
+| `manage`         | May call `/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`, `/api/blobs/*` |
+| `disabled`       | Refuse the key (403) without deleting it |
+
+- **`require_key: true`** refuses anonymous requests and unknown keys with `401`.
+  With `false`, keys are optional: an unknown credential is treated as anonymous
+  and forwarded untouched (many clients send a placeholder like `ollama`).
+- A recognised key is **stripped** before the request goes upstream.
+- Once a keys file is loaded, the **model-management endpoints need a `manage`
+  key** — anonymous callers and ordinary keys get `403`.
+- Requests without `X-Session-ID` are grouped under `key:<name>` instead of the IP.
+- Key limits apply **on top of** the global per-session `RATE_LIMIT_RPM` and budgets.
+- Edit the file and send `SIGHUP` (`docker compose kill -s HUP proxy`) to reload
+  without dropping streams; an invalid file is rejected and the old keys stay.
+- Refusals count in `ollama_proxy_key_denied_total{reason}`; the dashboard's
+  **Keys** tab shows each key's limits and today's usage, and filters requests by key.
+
+## Admin authentication
+
+Set `ADMIN_TOKEN` (16+ characters) to protect `/admin/api/*`:
+
+```bash
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:9091/admin/api/summary
+```
+
+The dashboard shows a sign-in form and swaps the token for an HttpOnly,
+`SameSite=Strict` session cookie (lifetime `ADMIN_SESSION_TTL`, default 7 days);
+rotating the token signs every browser out. `/metrics` stays open for Prometheus
+unless `METRICS_AUTH=true` (then configure the scrape job's `authorization`).
+
+### Separate admin listener
+
+`ADMIN_LISTEN_ADDR` moves `/admin/api/*`, `/metrics` and the static UI onto their own
+listener, so the proxy port can be exposed while the admin side stays on localhost or
+an internal network. The compose stack does this by default: the proxy publishes only
+`:8080`, and nginx (dashboard, `:3000`) and Prometheus reach the admin side on the
+internal `proxy:9091`. `/healthz` and `/readyz` answer on both.
+
 ## Rate limiting
 
 Set `-rate-limit` / `RATE_LIMIT_RPM` to cap requests **per session** per minute
@@ -745,6 +833,8 @@ go run ./cmd/ollama-proxy-metrics/ \
 │   ├── pricing/             # per-model cost table + cost calculation
 │   ├── events/              # in-process broker for the live (SSE) tail
 │   ├── ratelimit/           # per-session fixed-window limiter
+│   ├── keys/                # API keys file: identities, per-key limits, reload
+│   ├── adminauth/           # admin token + signed session cookie
 │   └── logging/             # size-based rotating log writer
 ├── frontend/                 # Vite + React + TypeScript + Recharts
 │   ├── src/
@@ -756,11 +846,14 @@ go run ./cmd/ollama-proxy-metrics/ \
 │   │       ├── DailyChart.tsx
 │   │       ├── RequestsTable.tsx
 │   │       ├── ModelsTable.tsx
-│   │       └── SessionsTable.tsx
+│   │       ├── SessionsTable.tsx
+│   │       ├── KeysTable.tsx
+│   │       └── AuthGate.tsx     # sign-in form when ADMIN_TOKEN is set
 │   ├── package.json
 │   └── vite.config.ts
 ├── grafana/                  # provisioned datasource + dashboard JSON
 ├── pricing.example.json      # sample cost table (copy + set PRICING_PATH)
+├── keys.example.json         # sample API keys file (copy + set KEYS_PATH)
 ├── Dockerfile                # backend (CGO-free static binary)
 ├── Dockerfile.frontend       # node build → nginx
 ├── nginx.conf                # proxies /admin/api (+ SSE) → backend

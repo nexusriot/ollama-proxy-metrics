@@ -1,6 +1,9 @@
 package db
 
 import (
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -702,5 +705,39 @@ func TestRenameModel_NoopForEmptyOrIdenticalName(t *testing.T) {
 		if err != nil || n != 0 {
 			t.Fatalf("RenameModel(%q,%q) = %d, %v; want 0, nil", c[0], c[1], n, err)
 		}
+	}
+}
+
+// TestInsertRequest_ConcurrentWritersOnFile pins that a file-backed store waits
+// for the write lock instead of failing with SQLITE_BUSY: without a busy
+// timeout nearly every concurrent insert was dropped.
+func TestInsertRequest_ConcurrentWritersOnFile(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	const writers, perWriter = 16, 25
+	errs := make(chan error, writers*perWriter)
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				if err := s.InsertRequest(sampleRecord(fmt.Sprintf("w%d-%d", w, i))); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent insert failed: %v", err)
+	}
+	if _, total, _ := s.ListRequests(1, 0, "", ""); total != writers*perWriter {
+		t.Errorf("rows = %d, want %d", total, writers*perWriter)
 	}
 }

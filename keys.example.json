@@ -1,0 +1,24 @@
+{
+  "require_key": false,
+  "keys": [
+    {
+      "name": "alice",
+      "key_sha256": "replace-with: printf %s 'the-actual-key' | sha256sum",
+      "rpm": 60,
+      "tokens_per_day": 200000,
+      "models": ["llama3", "qwen3*"]
+    },
+    {
+      "name": "batch-indexer",
+      "key": "change-me-to-a-long-random-string",
+      "tokens_per_day": 5000000,
+      "cost_per_day": 2.5,
+      "models": ["nomic-embed-text"]
+    },
+    {
+      "name": "ops",
+      "key": "change-me-too-another-long-random-string",
+      "manage": true
+    }
+  ]
+}

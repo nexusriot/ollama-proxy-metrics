@@ -2,15 +2,22 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   api,
   type Summary, type RequestRow, type DailyStat, type SessionStat,
-  type ModelStat, type Pricing, type StatusCount,
+  type ModelStat, type Pricing, type StatusCount, type KeysReport,
 } from './api'
 import { SummaryCards } from './components/SummaryCards'
 import { DailyChart } from './components/DailyChart'
 import { RequestsTable } from './components/RequestsTable'
 import { SessionsTable } from './components/SessionsTable'
 import { ModelsTable } from './components/ModelsTable'
+import { KeysTable } from './components/KeysTable'
 
-type Tab = 'overview' | 'requests' | 'models' | 'sessions'
+type Tab = 'overview' | 'requests' | 'models' | 'sessions' | 'keys'
+
+interface AppProps {
+  // authRequired shows the sign-out button; onLogout ends the admin session.
+  authRequired?: boolean
+  onLogout?: () => void
+}
 
 const PAGE = 50
 const LIVE_CAP = 200
@@ -23,7 +30,7 @@ function toISO(local: string): string {
   return isNaN(d.getTime()) ? '' : d.toISOString()
 }
 
-export default function App() {
+export default function App({ authRequired = false, onLogout }: AppProps) {
   const [tab, setTab] = useState<Tab>('overview')
 
   const [summary, setSummary]     = useState<Summary | null>(null)
@@ -35,6 +42,8 @@ export default function App() {
   const [statusCounts, setStatusCounts] = useState<StatusCount[]>([])
   const [models, setModels]       = useState<string[]>([])
   const [pricing, setPricing]     = useState<Pricing | null>(null)
+  const [keysReport, setKeysReport] = useState<KeysReport | null>(null)
+  const [loadingKeys, setLoadingKeys] = useState(true)
   const [error, setError]         = useState<string | null>(null)
 
   const [loadingSummary,  setLoadingSummary]  = useState(true)
@@ -47,7 +56,8 @@ export default function App() {
   const [offset,        setOffset]        = useState(0)
   const [filterModel,   setFilterModel]   = useState('')
   const [filterSession, setFilterSession] = useState('')
-  const [search,        setSearch]        = useState('')
+  const [filterKey,     setFilterKey]     = useState('')
+  const [search,       setSearch]        = useState('')
   const [since,         setSince]         = useState('') // datetime-local string
   const [until,         setUntil]         = useState('')
   const [errorsOnly,    setErrorsOnly]    = useState(false)
@@ -77,12 +87,13 @@ export default function App() {
   const requestFilters = useCallback(() => ({
     model: filterModel,
     session: filterSession,
+    key: filterKey,
     q: search,
     since: toISO(since),
     until: toISO(until),
     status: filterStatus,
     errors: errorsOnly,
-  }), [filterModel, filterSession, search, since, until, filterStatus, errorsOnly])
+  }), [filterModel, filterSession, filterKey, search, since, until, filterStatus, errorsOnly])
 
   const loadRequests = useCallback(async (off: number) => {
     setLoadingRequests(true)
@@ -124,6 +135,13 @@ export default function App() {
     catch { /* non-critical */ }
   }, [])
 
+  const loadKeys = useCallback(async () => {
+    setLoadingKeys(true)
+    try { setKeysReport(await api.keys()) }
+    catch (e) { setError(String(e)) }
+    finally { setLoadingKeys(false) }
+  }, [])
+
   const [cleaning, setCleaning] = useState(false)
 
   async function handleCleanup() {
@@ -151,8 +169,9 @@ export default function App() {
     void loadModelStats()
     void loadModels()
     void loadPricing()
+    void loadKeys()
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [days, offset, filterModel, filterSession, search, since, until, filterStatus, errorsOnly])
+  }, [days, offset, filterModel, filterSession, filterKey, search, since, until, filterStatus, errorsOnly])
 
   // initial load
   useEffect(() => { refreshAll() }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -193,9 +212,16 @@ export default function App() {
     setTab('requests')
   }
 
+  function handleSelectKey(name: string) {
+    setFilterKey(name)
+    setOffset(0)
+    setTab('requests')
+  }
+
   function clearFilters() {
     setFilterModel('')
     setFilterSession('')
+    setFilterKey('')
     setSearch('')
     setSince('')
     setUntil('')
@@ -203,7 +229,7 @@ export default function App() {
     setFilterStatus(0)
     setOffset(0)
   }
-  const hasFilters = Boolean(filterModel || filterSession || search || since || until || errorsOnly || filterStatus)
+  const hasFilters = Boolean(filterModel || filterSession || filterKey || search || since || until || errorsOnly || filterStatus)
 
   // Wrapper setters reset pagination so a new filter starts from page 1.
   const onSearch  = (v: string) => { setSearch(v); setOffset(0) }
@@ -220,6 +246,7 @@ export default function App() {
   const liveFiltered = liveRows.filter(r =>
     (!filterModel || r.model === filterModel) &&
     (!filterSession || (r.session_id || '').includes(filterSession)) &&
+    (!filterKey || r.api_key === filterKey) &&
     (!filterStatus || r.status_code === filterStatus) &&
     (!errorsOnly || isFailure(r)) &&
     (!q || `${r.model} ${r.session_id} ${r.endpoint} ${r.prompt_text} ${r.response_text}`.toLowerCase().includes(q)),
@@ -234,7 +261,7 @@ export default function App() {
         <h1>Ollama Proxy</h1>
         <span className="badge">Metrics</span>
         <nav>
-          {(['overview', 'requests', 'models', 'sessions'] as Tab[]).map(t => (
+          {(['overview', 'requests', 'models', 'sessions', 'keys'] as Tab[]).map(t => (
             <button
               key={t}
               className={tab === t ? 'active' : ''}
@@ -255,6 +282,11 @@ export default function App() {
         >
           {cleaning ? 'Clearing…' : '🗑 Clear stats'}
         </button>
+        {authRequired && onLogout && (
+          <button className="refresh-btn" onClick={onLogout} title="Sign out of the dashboard">
+            Sign out
+          </button>
+        )}
       </header>
 
       <main>
@@ -282,6 +314,19 @@ export default function App() {
               currency={currency}
             />
           </>
+        )}
+
+        {tab === 'requests' && filterKey && (
+          <div className="facets">
+            <span className="facet-label">API key</span>
+            <button
+              className="chip chip-on"
+              onClick={() => { setFilterKey(''); setOffset(0) }}
+              title="Remove the API key filter"
+            >
+              {filterKey} ✕
+            </button>
+          </div>
         )}
 
         {tab === 'requests' && (
@@ -318,6 +363,15 @@ export default function App() {
 
         {tab === 'models' && (
           <ModelsTable data={modelStats} loading={loadingModels} currency={currency} />
+        )}
+
+        {tab === 'keys' && (
+          <KeysTable
+            data={keysReport}
+            loading={loadingKeys}
+            onSelectKey={handleSelectKey}
+            currency={currency}
+          />
         )}
 
         {tab === 'sessions' && (

@@ -111,15 +111,24 @@ func (t *Tracker) Check(key string) (bool, Reason) {
 	if !t.Enabled() {
 		return true, ReasonNone
 	}
+	return t.CheckWith(key, t.limits)
+}
+
+// CheckWith is Check against explicit limits rather than the tracker's own, for
+// keys that each carry their own ceilings (API keys).
+func (t *Tracker) CheckWith(key string, limits Limits) (bool, Reason) {
+	if t == nil || (limits.TokensPerDay <= 0 && limits.CostPerDay <= 0) {
+		return true, ReasonNone
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.rollover()
 
 	u := t.usage[key]
-	if t.limits.TokensPerDay > 0 && u.Tokens >= t.limits.TokensPerDay {
+	if limits.TokensPerDay > 0 && u.Tokens >= limits.TokensPerDay {
 		return false, ReasonTokens
 	}
-	if t.limits.CostPerDay > 0 && u.Cost >= t.limits.CostPerDay {
+	if limits.CostPerDay > 0 && u.Cost >= limits.CostPerDay {
 		return false, ReasonCost
 	}
 	return true, ReasonNone

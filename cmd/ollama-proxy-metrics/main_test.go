@@ -276,3 +276,99 @@ func TestGetEnvHelpers(t *testing.T) {
 		t.Errorf("getEnv(unset) = %q, want the default", got)
 	}
 }
+
+func TestParseTrustedProxies(t *testing.T) {
+	got, err := parseTrustedProxies(" 10.0.0.0/8, 192.168.1.5 ,::1/128,")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := []string{"10.0.0.0/8", "192.168.1.5/32", "::1/128"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("entry %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+	if _, err := parseTrustedProxies("not-an-ip"); err == nil {
+		t.Error("expected an error for a malformed entry")
+	}
+}
+
+func TestServeAll_ServesBothAndStopsTogether(t *testing.T) {
+	mk := func(name string) server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, name) })
+		return server{name: name, srv: &http.Server{Handler: mux}, ln: listen(t)}
+	}
+	servers := []server{mk("proxy"), mk("admin")}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveAll(ctx, servers, time.Second) }()
+
+	for _, s := range servers {
+		resp, err := http.Get("http://" + s.ln.Addr().String() + "/")
+		if err != nil {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != s.name {
+			t.Errorf("%s listener answered %q", s.name, body)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveAll: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveAll did not return after cancel")
+	}
+}
+
+func TestServeAll_OneFailureStopsTheOther(t *testing.T) {
+	good := server{name: "proxy", srv: &http.Server{Handler: http.NewServeMux()}, ln: listen(t)}
+	broken := listen(t)
+	_ = broken.Close() // Serve on a closed listener fails at once
+	bad := server{name: "admin", srv: &http.Server{Handler: http.NewServeMux()}, ln: broken}
+
+	done := make(chan error, 1)
+	go func() { done <- serveAll(context.Background(), []server{good, bad}, time.Second) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "admin listener") {
+			t.Fatalf("err = %v, want the admin listener's failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed listener must stop the healthy one too")
+	}
+}
+
+func TestSeedKeyUsage_ExcludesCacheHits(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now()
+	for i, cached := range []bool{false, true} {
+		if err := store.InsertRequest(db.RequestRecord{
+			RequestID: fmt.Sprint(i), Timestamp: now, Endpoint: "/api/generate",
+			APIKey: "alice", TotalTokens: 10, Cached: cached,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracker := budget.New(budget.Limits{})
+	if err := seedKeyUsage(store, tracker); err != nil {
+		t.Fatal(err)
+	}
+	if _, usage := tracker.Snapshot(); usage["alice"].Tokens != 10 {
+		t.Errorf("seeded usage = %+v, want 10 tokens (cache hit excluded)", usage["alice"])
+	}
+}

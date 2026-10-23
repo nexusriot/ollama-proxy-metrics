@@ -64,11 +64,61 @@ func insertSample(t *testing.T, s *db.Store, id, model, session string, pt, ct i
 	}
 }
 
-func TestCORSHeaders(t *testing.T) {
+func TestCORS_NoWildcardByDefault(t *testing.T) {
 	mux := newTestMux(t, openTestDB(t))
-	rr := get(t, mux, "/admin/api/summary")
-	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Errorf("expected CORS *, got %q", got)
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/summary", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("an arbitrary site must not be allowed to read the API, got ACAO %q", got)
+	}
+}
+
+func TestCORS_AllowsConfiguredOrigin(t *testing.T) {
+	mux := http.NewServeMux()
+	New(Options{Store: openTestDB(t), CORSOrigins: []string{"http://localhost:5173/"}}).Register(mux, "/admin/api")
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/summary", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+		t.Errorf("ACAO = %q, want the configured origin echoed", got)
+	}
+}
+
+func TestCleanup_RejectsCrossSiteRequest(t *testing.T) {
+	store := openTestDB(t)
+	insertSample(t, store, "r1", "llama3", "s1", 10, 20)
+	mux := newTestMux(t, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/cleanup", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Origin", "https://evil.example")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-site cleanup status = %d, want 403", rr.Code)
+	}
+	if _, total, _ := store.ListRequests(10, 0, "", ""); total != 1 {
+		t.Errorf("rows after refused cleanup = %d, want 1", total)
+	}
+}
+
+func TestCleanup_AllowsSameOriginRequest(t *testing.T) {
+	store := openTestDB(t)
+	insertSample(t, store, "r1", "llama3", "s1", 10, 20)
+	mux := newTestMux(t, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/cleanup", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("same-origin cleanup status = %d, want 200", rr.Code)
 	}
 }
 

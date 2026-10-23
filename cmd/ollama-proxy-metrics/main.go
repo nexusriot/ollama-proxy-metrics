@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -22,12 +23,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/nexusriot/ollama-proxy-metrics/internal/adminauth"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/api"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/budget"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/cache"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/db"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/events"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/gate"
+	"github.com/nexusriot/ollama-proxy-metrics/internal/keys"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/logging"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/modelname"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/pricing"
@@ -96,6 +99,14 @@ type config struct {
 	logPath     string
 	staticDir   string
 	pricingPath string
+	corsOrigins string
+	trustedRaw  string
+
+	adminListen string
+	adminToken  string
+	adminTTL    time.Duration
+	metricsAuth bool
+	keysPath    string
 	rateLimit   int
 	logMaxMB    int
 	logBackups  int
@@ -120,6 +131,8 @@ type config struct {
 	circuitFailures int
 	circuitCooldown time.Duration
 	retryStatus     bool
+	idleTimeout     time.Duration
+	upstreamTimeout time.Duration
 
 	shutdownGrace time.Duration
 }
@@ -139,6 +152,20 @@ func parseFlags() config {
 		"directory of frontend static files to serve at / (env: STATIC_DIR)")
 	flag.StringVar(&c.pricingPath, "pricing", getEnv("PRICING_PATH", ""),
 		"path to a JSON pricing table for cost estimation (env: PRICING_PATH)")
+	flag.StringVar(&c.corsOrigins, "admin-cors-origins", getEnv("ADMIN_CORS_ORIGINS", ""),
+		"comma-separated cross-origin dashboards allowed to call /admin/api; empty = same-origin only (env: ADMIN_CORS_ORIGINS)")
+	flag.StringVar(&c.adminListen, "admin-listen", getEnv("ADMIN_LISTEN_ADDR", ""),
+		"serve the admin API, /metrics and the dashboard on this separate address; empty = share -listen (env: ADMIN_LISTEN_ADDR)")
+	flag.StringVar(&c.adminToken, "admin-token", getEnv("ADMIN_TOKEN", ""),
+		"token required by the admin API (Bearer header or dashboard login); empty = no auth (env: ADMIN_TOKEN)")
+	flag.DurationVar(&c.adminTTL, "admin-session-ttl", getEnvDuration("ADMIN_SESSION_TTL", adminauth.DefaultSessionTTL),
+		"how long a dashboard login lasts (env: ADMIN_SESSION_TTL)")
+	flag.BoolVar(&c.metricsAuth, "metrics-auth", getEnvBool("METRICS_AUTH", false),
+		"require the admin token on /metrics too (env: METRICS_AUTH)")
+	flag.StringVar(&c.keysPath, "keys", getEnv("KEYS_PATH", ""),
+		"JSON file of proxy API keys and their limits; reloaded on SIGHUP; empty = no keys (env: KEYS_PATH)")
+	flag.StringVar(&c.trustedRaw, "trusted-proxies", getEnv("TRUSTED_PROXIES", "127.0.0.0/8,::1/128"),
+		"comma-separated IPs/CIDRs whose X-Forwarded-For / X-Real-IP headers are believed (env: TRUSTED_PROXIES)")
 	flag.IntVar(&c.rateLimit, "rate-limit", getEnvInt("RATE_LIMIT_RPM", 0),
 		"max requests per session per minute; 0 disables (env: RATE_LIMIT_RPM)")
 	flag.IntVar(&c.logMaxMB, "log-max-mb", getEnvInt("LOG_MAX_MB", 50),
@@ -176,6 +203,10 @@ func parseFlags() config {
 
 	flag.BoolVar(&c.retryStatus, "retry-5xx", getEnvBool("RETRY_5XX", true),
 		"retry a 5xx response on the next upstream (env: RETRY_5XX)")
+	flag.DurationVar(&c.idleTimeout, "upstream-idle-timeout", getEnvDuration("UPSTREAM_IDLE_TIMEOUT", 5*time.Minute),
+		"abort an upstream exchange after this long without a byte (streams: including the wait for headers); 0 disables (env: UPSTREAM_IDLE_TIMEOUT)")
+	flag.DurationVar(&c.upstreamTimeout, "upstream-timeout", getEnvDuration("UPSTREAM_TIMEOUT", 0),
+		"hard cap on one upstream exchange end to end, the only bound on a non-stream generation; 0 disables (env: UPSTREAM_TIMEOUT)")
 	flag.DurationVar(&c.upstreamPoll, "upstream-poll", getEnvDuration("UPSTREAM_POLL", 30*time.Second),
 		"how often to poll each upstream's model list for routing; 0 disables (env: UPSTREAM_POLL)")
 	flag.IntVar(&c.circuitFailures, "circuit-failures", getEnvInt("CIRCUIT_FAILURES", 3),
@@ -224,6 +255,11 @@ func run(c config) error {
 		return fmt.Errorf("load pricing: %w", err)
 	}
 
+	trusted, err := parseTrustedProxies(c.trustedRaw)
+	if err != nil {
+		return fmt.Errorf("trusted proxies: %w", err)
+	}
+
 	aliases, err := modelname.ParseAliases(c.modelAliasesRaw)
 	if err != nil {
 		return fmt.Errorf("model aliases: %w", err)
@@ -234,6 +270,21 @@ func run(c config) error {
 			return fmt.Errorf("normalize backfill: %w", err)
 		}
 		log.Printf("normalized model names on %d existing rows", n)
+	}
+
+	adminAuth, err := adminauth.New(c.adminToken, c.adminTTL)
+	if err != nil {
+		return err
+	}
+	keyRegistry, err := keys.NewRegistry(c.keysPath)
+	if err != nil {
+		return fmt.Errorf("load keys: %w", err)
+	}
+	keyUsage := budget.New(budget.Limits{})
+	if keyRegistry.Current().Enabled() {
+		if err := seedKeyUsage(store, keyUsage); err != nil {
+			return fmt.Errorf("seed key usage: %w", err)
+		}
 	}
 
 	broker := events.NewBroker()
@@ -264,6 +315,7 @@ func run(c config) error {
 		OnRefresh:        metrics.ObserveUpstreams,
 	})
 	pool.Start(ctx)
+	go reloadKeysOnHUP(ctx, keyRegistry, logger)
 
 	proxyHandler := proxy.New(proxy.Options{
 		Pool:            pool,
@@ -282,19 +334,44 @@ func run(c config) error {
 		InjectUsage:     c.injectUsage,
 		EstimateTokens:  c.estimateTokens,
 		RetryStatus:     c.retryStatus,
+		TrustedProxies:  trusted,
+		IdleTimeout:     c.idleTimeout,
+		UpstreamTimeout: c.upstreamTimeout,
+		Keys:            keyRegistry,
+		KeyUsage:        keyUsage,
 	})
 
-	mux := http.NewServeMux()
+	// The proxy surface (/api, /v1) is what clients need; the admin surface
+	// (dashboard API, /metrics, static UI) exposes every captured prompt. With
+	// ADMIN_LISTEN_ADDR they get separate listeners, so the admin side can stay
+	// on localhost or an internal network while the proxy is exposed.
+	proxyMux := http.NewServeMux()
+	adminMux := proxyMux
+	if c.adminListen != "" {
+		adminMux = http.NewServeMux()
+	}
 
-	// Prometheus metrics
-	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-
-	// Liveness / readiness
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	healthz := func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintln(w, "ok")
-	})
-	mux.HandleFunc("/readyz", readyHandler(upstreams))
+	}
+	ready := readyHandler(upstreams)
+	for _, m := range uniqueMuxes(proxyMux, adminMux) {
+		m.HandleFunc("/healthz", healthz)
+		m.HandleFunc("/readyz", ready)
+	}
+
+	// Ollama native API + OpenAI-compatible API
+	proxyMux.Handle("/api/", proxyHandler)
+	proxyMux.Handle("/v1/", proxyHandler)
+
+	// Prometheus metrics
+	metricsHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	if c.metricsAuth {
+		adminMux.HandleFunc("/metrics", adminAuth.Require(metricsHandler.ServeHTTP))
+	} else {
+		adminMux.Handle("/metrics", metricsHandler)
+	}
 
 	// Admin REST API (feeds the React dashboard)
 	apiHandler := api.New(api.Options{
@@ -302,34 +379,59 @@ func run(c config) error {
 		Prices:  prices,
 		Events:  broker,
 		Budgets: budgets,
+
+		CORSOrigins: strings.Split(c.corsOrigins, ","),
+		Auth:        adminAuth,
+		Keys:        keyRegistry,
+		KeyUsage:    keyUsage,
 	})
-	apiHandler.Register(mux, "/admin/api")
+	apiHandler.Register(adminMux, "/admin/api")
 
 	// Optional: serve compiled React frontend from staticDir
 	if c.staticDir != "" {
-		mux.Handle("/", http.FileServer(http.Dir(c.staticDir)))
+		adminMux.Handle("/", http.FileServer(http.Dir(c.staticDir)))
 	} else {
-		mux.HandleFunc("/", infoPage)
+		adminMux.HandleFunc("/", infoPage)
 	}
 
-	// Ollama native API + OpenAI-compatible API
-	mux.Handle("/api/", proxyHandler)
-	mux.Handle("/v1/", proxyHandler)
-
-	ln, err := net.Listen("tcp", c.listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", c.listenAddr, err)
+	// No ReadTimeout/WriteTimeout: generations stream for minutes. Bounding the
+	// header read alone stops idle half-open connections from piling up.
+	servers := []server{{
+		name: "proxy",
+		addr: c.listenAddr,
+		srv:  &http.Server{Handler: proxyMux, ReadHeaderTimeout: 30 * time.Second},
+	}}
+	if c.adminListen != "" {
+		servers = append(servers, server{
+			name: "admin",
+			addr: c.adminListen,
+			srv:  &http.Server{Handler: adminMux, ReadHeaderTimeout: 30 * time.Second},
+		})
+	}
+	for i := range servers {
+		ln, err := net.Listen("tcp", servers[i].addr)
+		if err != nil {
+			for _, s := range servers[:i] {
+				_ = s.ln.Close()
+			}
+			return fmt.Errorf("listen on %s: %w", servers[i].addr, err)
+		}
+		servers[i].ln = ln
 	}
 
 	upstreamList := make([]string, len(upstreams))
 	for i, u := range upstreams {
 		upstreamList[i] = u.String()
 	}
-	log.Printf("starting ollama-proxy on %s  upstreams=%s  db=%s  log=%s  rate-limit-rpm=%d  pricing=%q",
-		c.listenAddr, strings.Join(upstreamList, ","), c.dbPath, c.logPath, c.rateLimit, c.pricingPath)
+	adminAddr := c.adminListen
+	if adminAddr == "" {
+		adminAddr = c.listenAddr + " (shared)"
+	}
+	log.Printf("starting ollama-proxy on %s  admin=%s  admin-auth=%t  keys=%q  upstreams=%s  db=%s  log=%s  rate-limit-rpm=%d  pricing=%q",
+		c.listenAddr, adminAddr, adminAuth.Enabled(), c.keysPath, strings.Join(upstreamList, ","),
+		c.dbPath, c.logPath, c.rateLimit, c.pricingPath)
 
-	srv := &http.Server{Handler: mux}
-	if err := serve(ctx, srv, ln, c.shutdownGrace); err != nil {
+	if err := serveAll(ctx, servers, c.shutdownGrace); err != nil {
 		return fmt.Errorf("server: %w", err)
 	}
 	log.Print("shutdown complete")
@@ -363,6 +465,87 @@ func serve(ctx context.Context, srv *http.Server, ln net.Listener, grace time.Du
 		return err
 	}
 	return <-errCh
+}
+
+// server is one listener and the http.Server bound to it.
+type server struct {
+	name string
+	addr string
+	srv  *http.Server
+	ln   net.Listener
+}
+
+// serveAll runs every server until ctx is cancelled, shutting all of them down
+// gracefully together. If one fails, the others are stopped too: a proxy whose
+// admin listener died (or vice versa) should exit rather than limp on.
+func serveAll(ctx context.Context, servers []server, grace time.Duration) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	errCh := make(chan error, len(servers))
+	for _, s := range servers {
+		go func(s server) {
+			err := serve(ctx, s.srv, s.ln, grace)
+			if err != nil {
+				err = fmt.Errorf("%s listener: %w", s.name, err)
+				cancel()
+			}
+			errCh <- err
+		}(s)
+	}
+	var first error
+	for range servers {
+		if err := <-errCh; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// uniqueMuxes drops the duplicate when both listeners share one mux.
+func uniqueMuxes(a, b *http.ServeMux) []*http.ServeMux {
+	if a == b {
+		return []*http.ServeMux{a}
+	}
+	return []*http.ServeMux{a, b}
+}
+
+// reloadKeysOnHUP re-reads the keys file on SIGHUP, keeping the old keys if the
+// new file is invalid, so a typo cannot lock every client out.
+func reloadKeysOnHUP(ctx context.Context, reg *keys.Registry, logger *slog.Logger) {
+	if reg.Path() == "" {
+		return
+	}
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			if err := reg.Reload(); err != nil {
+				logger.Error("keys reload failed; keeping previous keys", "path", reg.Path(), "error", err)
+				continue
+			}
+			logger.Info("keys reloaded", "path", reg.Path(), "keys", len(reg.Current().Infos()))
+		}
+	}
+}
+
+// seedKeyUsage primes the per-key budget tracker with today's usage in SQLite.
+func seedKeyUsage(store *db.Store, tracker *budget.Tracker) error {
+	day := tracker.Day()
+	rows, err := store.KeyUsageSince(day + "T00:00:00Z")
+	if err != nil {
+		return err
+	}
+	usage := make(map[string]budget.Usage, len(rows))
+	for _, r := range rows {
+		usage[r.SessionID] = budget.Usage{Tokens: r.Tokens, Cost: r.Cost}
+	}
+	tracker.Seed(day, usage)
+	return nil
 }
 
 // seedBudgets primes the in-memory budget tracker with today's usage already in
@@ -443,6 +626,32 @@ func parseUpstreams(raw string) ([]*url.URL, error) {
 	return out, nil
 }
 
+// parseTrustedProxies parses a comma-separated list of IPs and CIDR prefixes.
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if strings.Contains(p, "/") {
+			prefix, err := netip.ParsePrefix(p)
+			if err != nil {
+				return nil, fmt.Errorf("parse %q: %w", p, err)
+			}
+			out = append(out, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(p)
+		if err != nil {
+			return nil, fmt.Errorf("parse %q: %w", p, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
+}
+
 // readyHandler returns 200 if at least one upstream answers /api/version quickly,
 // otherwise 503. Useful as a container/orchestrator readiness probe.
 func readyHandler(upstreams []*url.URL) http.HandlerFunc {
@@ -480,6 +689,8 @@ func infoPage(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "  /healthz     — liveness")
 	fmt.Fprintln(w, "  /readyz      — readiness (pings upstream)")
 	fmt.Fprintln(w, "  /admin/api/* — metrics REST API")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "  (with ADMIN_LISTEN_ADDR, /metrics and /admin/api/* move to that address)")
 }
 
 // buildLogger creates a slog.Logger that writes JSON to both stdout and a

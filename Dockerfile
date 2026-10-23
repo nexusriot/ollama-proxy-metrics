@@ -22,7 +22,7 @@ COPY --from=builder /bin/ollama-proxy /bin/ollama-proxy
 # Data dir: SQLite DB + logs live here. Mount as a volume in production.
 VOLUME ["/data"]
 
-EXPOSE 8080
+EXPOSE 8080 9091
 
 ENV LISTEN_ADDR=":8080" \
     OLLAMA_UPSTREAM="http://ollama:11434" \

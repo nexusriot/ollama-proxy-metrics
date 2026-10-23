@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS requests (
     prompt_text       TEXT    NOT NULL DEFAULT '',
     response_text     TEXT    NOT NULL DEFAULT '',
     tokens_estimated  INTEGER NOT NULL DEFAULT 0,
-    cached            INTEGER NOT NULL DEFAULT 0
+    cached            INTEGER NOT NULL DEFAULT 0,
+    api_key           TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_requests_timestamp  ON requests(timestamp);
@@ -55,6 +56,10 @@ var migrations = []string{
 	`ALTER TABLE requests ADD COLUMN response_text TEXT   NOT NULL DEFAULT ''`,
 	`ALTER TABLE requests ADD COLUMN tokens_estimated INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE requests ADD COLUMN cached           INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE requests ADD COLUMN api_key          TEXT    NOT NULL DEFAULT ''`,
+	// Indexes on migrated columns must follow their ALTER: in the schema they
+	// would fail on an old database that does not have the column yet.
+	`CREATE INDEX IF NOT EXISTS idx_requests_api_key ON requests(api_key)`,
 }
 
 // Store wraps a SQLite database connection.
@@ -64,13 +69,26 @@ type Store struct {
 
 // Open opens (or creates) the SQLite database at path and applies the schema.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	inMemory := path == ":memory:"
+	dsn := path
+	if !inMemory {
+		// Pragmas go in the DSN so that every pooled connection gets them, not
+		// just the one that happens to run an Exec. busy_timeout matters most:
+		// without it a concurrent writer fails at once with SQLITE_BUSY and the
+		// request record is silently lost. WAL lets readers run alongside it.
+		dsn += "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
 	}
-	// WAL mode for better write concurrency.
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		return nil, fmt.Errorf("set WAL mode: %w", err)
+	if inMemory {
+		// Each connection to ":memory:" is a separate, empty database.
+		db.SetMaxOpenConns(1)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
 	}
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("create schema: %w", err)
@@ -109,6 +127,8 @@ type RequestRecord struct {
 	ResponseText     string
 	TokensEstimated  bool
 	Cached           bool
+	// APIKey is the name (never the secret) of the proxy API key used, if any.
+	APIKey string
 }
 
 // InsertRequest persists a RequestRecord.
@@ -119,8 +139,8 @@ func (s *Store) InsertRequest(r RequestRecord) error {
 			status_code, duration_ms, ttft_ms, request_bytes, response_bytes,
 			prompt_tokens, completion_tokens, total_tokens, cost,
 			error_message, client_ip, user_agent,
-			prompt_text, response_text, tokens_estimated, cached
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			prompt_text, response_text, tokens_estimated, cached, api_key
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.RequestID,
 		r.SessionID,
 		r.Timestamp.UTC().Format(time.RFC3339Nano),
@@ -144,6 +164,7 @@ func (s *Store) InsertRequest(r RequestRecord) error {
 		r.ResponseText,
 		boolToInt(r.TokensEstimated),
 		boolToInt(r.Cached),
+		r.APIKey,
 	)
 	return err
 }
@@ -174,6 +195,7 @@ type RequestRow struct {
 	ResponseText     string    `json:"response_text"`
 	TokensEstimated  bool      `json:"tokens_estimated"`
 	Cached           bool      `json:"cached"`
+	APIKey           string    `json:"api_key"`
 }
 
 // selectColumns is the canonical column list for reading full request rows.
@@ -182,7 +204,7 @@ const selectColumns = `
 	status_code, duration_ms, ttft_ms, request_bytes, response_bytes,
 	prompt_tokens, completion_tokens, total_tokens, cost,
 	error_message, client_ip, user_agent,
-	prompt_text, response_text, tokens_estimated, cached`
+	prompt_text, response_text, tokens_estimated, cached, api_key`
 
 // scanRow scans one full request row from a *sql.Rows positioned at a record.
 func scanRow(dbRows *sql.Rows) (RequestRow, error) {
@@ -195,7 +217,7 @@ func scanRow(dbRows *sql.Rows) (RequestRow, error) {
 		&r.StatusCode, &r.DurationMS, &r.TTFTMs, &r.RequestBytes, &r.ResponseBytes,
 		&r.PromptTokens, &r.CompletionTokens, &r.TotalTokens, &r.Cost,
 		&r.ErrorMessage, &r.ClientIP, &r.UserAgent,
-		&r.PromptText, &r.ResponseText, &estimatedInt, &cachedInt,
+		&r.PromptText, &r.ResponseText, &estimatedInt, &cachedInt, &r.APIKey,
 	)
 	if err != nil {
 		return r, err
@@ -212,6 +234,7 @@ func scanRow(dbRows *sql.Rows) (RequestRow, error) {
 type RequestFilter struct {
 	Model   string // exact model match
 	Session string // exact session_id match
+	APIKey  string // exact api_key (key name) match
 	Query   string // case-insensitive substring across endpoint/model/session/prompt/response
 	Since   string // inclusive lower bound on timestamp (RFC3339; lexical == chronological)
 	Until   string // inclusive upper bound on timestamp (RFC3339)
@@ -232,6 +255,10 @@ func filterClause(f RequestFilter) (where string, args []interface{}) {
 	if f.Session != "" {
 		conds = append(conds, "session_id = ?")
 		args = append(args, f.Session)
+	}
+	if f.APIKey != "" {
+		conds = append(conds, "api_key = ?")
+		args = append(args, f.APIKey)
 	}
 	if f.Query != "" {
 		like := "%" + escapeLike(f.Query) + "%"
@@ -603,16 +630,44 @@ type SessionUsage struct {
 }
 
 // UsageSince returns per-session token and cost totals for rows at or after the
-// given RFC3339 timestamp. It seeds the in-memory budget tracker at startup so a
-// restart resumes the day's accounting instead of resetting it.
+// given RFC3339 timestamp, excluding cache hits, which are never charged. It
+// seeds the in-memory budget tracker at startup so a restart resumes the day's
+// accounting instead of resetting it.
 func (s *Store) UsageSince(since string) ([]SessionUsage, error) {
 	rows, err := s.db.Query(`
 		SELECT session_id,
 		       COALESCE(SUM(total_tokens),0),
 		       COALESCE(SUM(cost),0.0)
 		FROM requests
-		WHERE session_id != '' AND timestamp >= ?
+		WHERE session_id != '' AND cached = 0 AND timestamp >= ?
 		GROUP BY session_id`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SessionUsage
+	for rows.Next() {
+		var u SessionUsage
+		if err := rows.Scan(&u.SessionID, &u.Tokens, &u.Cost); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// KeyUsageSince returns per-API-key token and cost totals for rows at or after
+// since, excluding cache hits (they cost nothing upstream). It seeds the per-key
+// budget tracker at startup.
+func (s *Store) KeyUsageSince(since string) ([]SessionUsage, error) {
+	rows, err := s.db.Query(`
+		SELECT api_key,
+		       COALESCE(SUM(total_tokens),0),
+		       COALESCE(SUM(cost),0.0)
+		FROM requests
+		WHERE api_key != '' AND cached = 0 AND timestamp >= ?
+		GROUP BY api_key`, since)
 	if err != nil {
 		return nil, err
 	}

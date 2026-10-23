@@ -7,6 +7,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	"github.com/nexusriot/ollama-proxy-metrics/internal/db"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/events"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/gate"
+	"github.com/nexusriot/ollama-proxy-metrics/internal/keys"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/modelname"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/pricing"
 	"github.com/nexusriot/ollama-proxy-metrics/internal/ratelimit"
@@ -43,6 +46,57 @@ const StatusClientClosed = 499
 // connection is returned to the pool. Reading a little keeps the connection
 // reusable; reading all of a large error page would waste time on a failover.
 const drainLimit = 64 << 10
+
+// captureLimit bounds how much of a non-stream response is held in memory for
+// token parsing and caching. The response itself is always relayed in full; a
+// larger one is simply not parsed or cached.
+const captureLimit = 32 << 20
+
+// maxParseLine is the longest streamed line that is parsed for text and tokens.
+// Longer lines are still relayed verbatim, just not inspected.
+const maxParseLine = 1 << 20
+
+// hopHeaders are connection-scoped headers that a proxy must not forward
+// (RFC 9110 §7.6.1). Headers named in Connection are dropped as well.
+var hopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// removeHopHeaders deletes the hop-by-hop headers from h in place.
+func removeHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopHeaders {
+		h.Del(name)
+	}
+}
+
+// cappedBuffer keeps the first limit bytes written to it and drops the rest,
+// remembering that it did. It never fails, so it can sit under a TeeReader
+// without interrupting the relay.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := c.limit - c.buf.Len(); room < len(p) {
+		c.truncated = true
+		if room > 0 {
+			c.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
 
 // requestPayload is the minimal incoming JSON shape we care about. The fields
 // overlap across Ollama native and OpenAI-compatible requests.
@@ -167,6 +221,7 @@ type Metrics struct {
 	TokensOut   *prometheus.CounterVec
 	CostTotal   *prometheus.CounterVec
 	RateLimited prometheus.Counter
+	KeyDenied   *prometheus.CounterVec
 
 	EstimatedTokens  *prometheus.CounterVec
 	BudgetDenied     *prometheus.CounterVec
@@ -179,6 +234,7 @@ type Metrics struct {
 	UpstreamUp       *prometheus.GaugeVec
 	UpstreamRequests *prometheus.CounterVec
 	Retries          *prometheus.CounterVec
+	UpstreamTimeouts *prometheus.CounterVec
 }
 
 // NewMetrics creates and registers a fresh set of Prometheus metrics using reg.
@@ -230,6 +286,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "ollama_proxy_rate_limited_total",
 			Help: "Total requests rejected by the per-session rate limiter.",
 		}),
+
+		KeyDenied: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "ollama_proxy_key_denied_total",
+			Help: "Total requests refused by API-key checks, by reason.",
+		}, []string{"reason"}),
 
 		// Estimated tokens are kept out of the prompt/completion counters on
 		// purpose: those are sourced from the model's own eval stats and stay
@@ -289,13 +350,18 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "ollama_proxy_upstream_retries_total",
 			Help: "Total forwarding attempts retried on another upstream.",
 		}, []string{"reason"}),
+
+		UpstreamTimeouts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "ollama_proxy_upstream_timeouts_total",
+			Help: "Upstream exchanges aborted by the proxy's own timeouts, by phase (headers, body, total).",
+		}, []string{"upstream", "phase"}),
 	}
 	reg.MustRegister(
 		m.ReqTotal, m.ReqDuration, m.TTFT, m.BytesIn, m.BytesOut,
-		m.TokensIn, m.TokensOut, m.CostTotal, m.RateLimited,
+		m.TokensIn, m.TokensOut, m.CostTotal, m.RateLimited, m.KeyDenied,
 		m.EstimatedTokens, m.BudgetDenied, m.Inflight, m.QueueWait, m.QueueRejected,
 		m.CacheHits, m.CacheMisses, m.CacheSavedTokens,
-		m.UpstreamUp, m.UpstreamRequests, m.Retries,
+		m.UpstreamUp, m.UpstreamRequests, m.Retries, m.UpstreamTimeouts,
 	)
 	return m
 }
@@ -324,6 +390,9 @@ type Handler struct {
 	budgets    *budget.Tracker
 	gate       *gate.Gate
 	cache      *cache.Cache
+	keys       *keys.Registry
+	keyLimiter *ratelimit.Limiter
+	keyUsage   *budget.Tracker
 
 	maxBodyBytes    int64
 	normalizeModels bool
@@ -331,6 +400,9 @@ type Handler struct {
 	injectUsage     bool
 	estimateTokens  bool
 	retryStatus     bool
+	trustedProxies  []netip.Prefix
+	idleTimeout     time.Duration
+	upstreamTimeout time.Duration
 }
 
 // Options configures a proxy Handler. Only Store, Logger, Metrics and one of
@@ -352,6 +424,12 @@ type Options struct {
 	Budgets *budget.Tracker
 	Gate    *gate.Gate
 	Cache   *cache.Cache
+	// Keys authenticates callers by API key and carries their limits. Nil (or
+	// an empty registry) leaves the proxy open, as before keys existed.
+	Keys *keys.Registry
+	// KeyUsage accumulates each key's daily usage for its budget. Optional; one
+	// is created when nil. Pass one to seed it from SQLite or to report on it.
+	KeyUsage *budget.Tracker
 
 	// MaxBodyBytes caps the request body the proxy will buffer. 0 is unlimited.
 	MaxBodyBytes int64
@@ -365,6 +443,16 @@ type Options struct {
 	EstimateTokens bool
 	// RetryStatus retries a 5xx response on the next upstream.
 	RetryStatus bool
+	// TrustedProxies are the peers whose X-Forwarded-For / X-Real-IP headers are
+	// believed. Anyone else could put any address there, and the client IP is
+	// the session key (hence rate limit and budget) for requests without
+	// X-Session-ID. Empty trusts nobody.
+	TrustedProxies []netip.Prefix
+	// IdleTimeout aborts an upstream exchange after this long without a byte
+	// (for streams, including the wait for headers). 0 disables it.
+	IdleTimeout time.Duration
+	// UpstreamTimeout caps one upstream exchange end to end. 0 disables it.
+	UpstreamTimeout time.Duration
 }
 
 // New creates a new proxy Handler from opts.
@@ -372,6 +460,10 @@ func New(opts Options) *Handler {
 	pool := opts.Pool
 	if pool == nil {
 		pool = upstream.New(upstream.Options{URLs: opts.Upstreams, Logger: opts.Logger})
+	}
+	keyUsage := opts.KeyUsage
+	if keyUsage == nil {
+		keyUsage = budget.New(budget.Limits{})
 	}
 	return &Handler{
 		pool: pool,
@@ -388,12 +480,18 @@ func New(opts Options) *Handler {
 		budgets:         opts.Budgets,
 		gate:            opts.Gate,
 		cache:           opts.Cache,
+		keys:            opts.Keys,
+		keyLimiter:      ratelimit.New(0, time.Minute),
+		keyUsage:        keyUsage,
 		maxBodyBytes:    opts.MaxBodyBytes,
 		normalizeModels: opts.NormalizeModels,
 		modelAliases:    opts.ModelAliases,
 		injectUsage:     opts.InjectUsage,
 		estimateTokens:  opts.EstimateTokens,
 		retryStatus:     opts.RetryStatus,
+		trustedProxies:  opts.TrustedProxies,
+		idleTimeout:     opts.IdleTimeout,
+		upstreamTimeout: opts.UpstreamTimeout,
 	}
 }
 
@@ -405,6 +503,7 @@ func (h *Handler) Pool() *upstream.Pool { return h.pool }
 type reqCtx struct {
 	reqID       string
 	sessionID   string
+	apiKey      string
 	clientIP    string
 	endpoint    string
 	method      string
@@ -419,38 +518,55 @@ type reqCtx struct {
 
 // ServeHTTP implements http.Handler; proxies /api/* and /v1/* to an upstream.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	reqID := newRequestID()
-	sessionID := extractSessionID(r)
-	clientIP := extractClientIP(r)
-	endpoint := r.URL.Path
+	rc := reqCtx{
+		reqID:    newRequestID(),
+		clientIP: extractClientIP(r, h.trustedProxies),
+		endpoint: r.URL.Path,
+		method:   r.Method,
+		start:    time.Now(),
+	}
 
 	h.metrics.Inflight.Inc()
 	defer h.metrics.Inflight.Dec()
 
+	key, ok := h.authenticate(w, r, &rc)
+	if !ok {
+		return
+	}
+	fallback := rc.clientIP
+	if key != nil {
+		// Requests without X-Session-ID group under their key rather than under
+		// whichever address they came from.
+		fallback = "key:" + key.Name
+	}
+	rc.sessionID = extractSessionID(r, fallback)
+
+	if !h.admitKey(w, r, rc, key) {
+		return
+	}
+
 	// Per-session rate limiting (optional).
-	if h.limiter.Enabled() && !h.limiter.Allow(sessionID) {
+	if h.limiter.Enabled() && !h.limiter.Allow(rc.sessionID) {
 		h.metrics.RateLimited.Inc()
 		w.Header().Set("Retry-After", "60")
 		http.Error(w, "rate limit exceeded for session", http.StatusTooManyRequests)
-		h.recordError(reqID, sessionID, endpoint, r, start, clientIP,
-			http.StatusTooManyRequests, 0, 0, "rate limit exceeded")
+		h.recordError(r, rc, http.StatusTooManyRequests, 0, "rate limit exceeded")
 		return
 	}
 
 	// Daily token/cost budget (optional). Checked before the body is read: an
 	// exhausted session should not get to spend memory either.
-	if ok, reason := h.budgets.Check(sessionID); !ok {
+	if ok, reason := h.budgets.Check(rc.sessionID); !ok {
 		h.metrics.BudgetDenied.WithLabelValues(string(reason)).Inc()
 		retryAfter := h.budgets.RetryAfter()
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		http.Error(w, "daily budget exceeded for session: "+string(reason), http.StatusTooManyRequests)
-		h.recordError(reqID, sessionID, endpoint, r, start, clientIP,
-			http.StatusTooManyRequests, 0, 0, "budget exceeded: "+string(reason))
+		h.recordError(r, rc, http.StatusTooManyRequests, 0, "budget exceeded: "+string(reason))
 		return
 	}
 
 	bodyBuf, err := h.readBody(w, r)
+	rc.reqBytes = int64(len(bodyBuf))
 	if err != nil {
 		status := http.StatusBadRequest
 		msg := "read body: " + err.Error()
@@ -460,40 +576,41 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			msg = fmt.Sprintf("request body exceeds the %d byte limit", h.maxBodyBytes)
 		}
 		http.Error(w, msg, status)
-		h.recordError(reqID, sessionID, endpoint, r, start, clientIP,
-			status, int64(len(bodyBuf)), 0, msg)
+		h.recordError(r, rc, status, 0, msg)
 		return
 	}
 
 	var payload requestPayload
 	_ = json.Unmarshal(bodyBuf, &payload) // best-effort
 
+	endpoint := rc.endpoint
 	isOpenAI := strings.HasPrefix(endpoint, "/v1/")
-	promptText := extractPromptText(payload)
 	model := h.resolveModel(payload.Model)
 	stream := determineStream(r.Method, endpoint, isOpenAI, payload.Stream)
 	streamLabel := strconv.FormatBool(stream)
 
-	h.metrics.BytesIn.WithLabelValues(endpoint, model, streamLabel).Add(float64(len(bodyBuf)))
-
-	rc := reqCtx{
-		reqID:       reqID,
-		sessionID:   sessionID,
-		clientIP:    clientIP,
-		endpoint:    endpoint,
-		method:      r.Method,
-		model:       model,
-		promptText:  promptText,
-		streamLabel: streamLabel,
-		reqBytes:    int64(len(bodyBuf)),
-		isOpenAI:    isOpenAI,
-		start:       start,
+	if key != nil && payload.Model != "" && !key.AllowsModel(payload.Model, model) {
+		h.metrics.KeyDenied.WithLabelValues("model").Inc()
+		msg := fmt.Sprintf("API key %q may not use model %q", key.Name, payload.Model)
+		http.Error(w, msg, http.StatusForbidden)
+		h.recordError(r, rc, http.StatusForbidden, 0, msg)
+		return
 	}
 
+	h.metrics.BytesIn.WithLabelValues(endpoint, model, streamLabel).Add(float64(len(bodyBuf)))
+
+	rc.model = model
+	rc.promptText = extractPromptText(payload)
+	rc.streamLabel = streamLabel
+	rc.isOpenAI = isOpenAI
 	// Cache lookup happens before the concurrency gate: a hit costs no upstream
 	// work, so it has no business queueing behind requests that do.
 	if h.cacheable(r.Method, endpoint, stream) {
-		rc.cacheKey = cache.Key(endpoint, r.Method, string(bodyBuf))
+		// The credentials are part of the key: behind an authenticating upstream
+		// one caller's answer must never be replayed to another. Key hashes them.
+		rc.cacheKey = cache.Key(endpoint, r.Method, r.URL.RawQuery, rc.apiKey,
+			r.Header.Get("Authorization"), r.Header.Get("X-API-Key"),
+			r.Header.Get("Cookie"), string(bodyBuf))
 		if entry, ok := h.cache.Get(rc.cacheKey); ok {
 			h.metrics.CacheHits.WithLabelValues(endpoint, model).Inc()
 			h.serveFromCache(w, r, rc, entry)
@@ -515,19 +632,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		forwardBody = injectStreamUsage(bodyBuf)
 	}
 
-	resp, err := h.forward(r, endpoint, model, forwardBody)
+	resp, err := h.forward(r, endpoint, model, forwardBody, stream)
 	if err != nil {
 		statusCode := http.StatusBadGateway
+		errMsg := "upstream: " + err.Error()
+		clientMsg := "upstream error"
+		switch {
+		case r.Context().Err() != nil:
+			statusCode = StatusClientClosed
+			errMsg = "client cancelled before the upstream answered: " + err.Error()
+		case errors.Is(err, errUpstreamTimeout):
+			statusCode = http.StatusGatewayTimeout
+			clientMsg = "upstream timed out"
+		}
 		h.metrics.ReqTotal.WithLabelValues(endpoint, model, strconv.Itoa(statusCode), streamLabel).Inc()
-		h.metrics.ReqDuration.WithLabelValues(endpoint, model, streamLabel).Observe(time.Since(start).Seconds())
-		http.Error(w, "upstream error", statusCode)
-		h.recordError(reqID, sessionID, endpoint, r, start, clientIP,
-			statusCode, int64(len(bodyBuf)), 0, "upstream: "+err.Error())
+		h.metrics.ReqDuration.WithLabelValues(endpoint, model, streamLabel).Observe(time.Since(rc.start).Seconds())
+		if statusCode != StatusClientClosed {
+			http.Error(w, clientMsg, statusCode)
+		}
+		h.recordError(r, rc, statusCode, 0, errMsg)
 		return
 	}
 	defer resp.Body.Close()
 
-	// Copy response headers.
+	// Copy response headers, minus the connection-scoped ones. Cleaning them in
+	// place also keeps them out of a cache entry built from resp.Header.
+	removeHopHeaders(resp.Header)
 	for k, vals := range resp.Header {
 		for _, v := range vals {
 			w.Header().Add(k, v)
@@ -543,6 +673,94 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.serveNonStream(w, resp, r, rc)
 	}
+}
+
+// managementPrefixes are the Ollama endpoints that change what the server holds
+// (pull/push/create/copy/delete models, upload blobs). With keys configured they
+// need a key with "manage": a key for chatting must not be able to delete models.
+var managementPrefixes = []string{
+	"/api/pull", "/api/push", "/api/create", "/api/copy", "/api/delete", "/api/blobs/",
+}
+
+func isManagementEndpoint(endpoint string) bool {
+	for _, p := range managementPrefixes {
+		if endpoint == strings.TrimSuffix(p, "/") || strings.HasPrefix(endpoint, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// authenticate resolves the caller's API key. It returns ok=false after
+// answering the request itself (401/403). A nil key with ok=true is an anonymous
+// request that the configuration allows.
+//
+// An unrecognised key is refused only when keys are required. Otherwise it is
+// treated as anonymous and its header forwarded untouched: many OpenAI clients
+// insist on sending some key ("ollama"), and an upstream may want its own.
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, rc *reqCtx) (*keys.Key, bool) {
+	set := h.keys.Current()
+	if !set.Enabled() {
+		return nil, true
+	}
+
+	deny := func(status int, reason, msg string) (*keys.Key, bool) {
+		h.metrics.KeyDenied.WithLabelValues(reason).Inc()
+		if status == http.StatusUnauthorized {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ollama-proxy"`)
+		}
+		http.Error(w, msg, status)
+		h.recordError(r, *rc, status, 0, msg)
+		return nil, false
+	}
+
+	secret, header := keys.Credential(r)
+	key := set.Lookup(secret)
+	switch {
+	case key == nil && set.RequireKey():
+		if secret == "" {
+			return deny(http.StatusUnauthorized, "missing", "API key required")
+		}
+		return deny(http.StatusUnauthorized, "invalid", "invalid API key")
+	case key != nil && key.Disabled:
+		rc.apiKey = key.Name
+		return deny(http.StatusForbidden, "disabled", "API key is disabled")
+	}
+
+	if key != nil {
+		rc.apiKey = key.Name
+		// The key authenticates to this proxy, not to Ollama: never pass it on.
+		r.Header.Del(header)
+	}
+
+	if isManagementEndpoint(rc.endpoint) && (key == nil || !key.Manage) {
+		return deny(http.StatusForbidden, "manage", "model management requires an API key with manage permission")
+	}
+	return key, true
+}
+
+// admitKey applies a key's own rate limit and daily budget. Like the session
+// checks, it runs before the body is read.
+func (h *Handler) admitKey(w http.ResponseWriter, r *http.Request, rc reqCtx, key *keys.Key) bool {
+	if key == nil {
+		return true
+	}
+	if !h.keyLimiter.AllowLimit(key.Name, key.RPM) {
+		h.metrics.KeyDenied.WithLabelValues("rate_limit").Inc()
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limit exceeded for API key", http.StatusTooManyRequests)
+		h.recordError(r, rc, http.StatusTooManyRequests, 0, "key rate limit exceeded")
+		return false
+	}
+	limits := budget.Limits{TokensPerDay: key.TokensPerDay, CostPerDay: key.CostPerDay}
+	if ok, reason := h.keyUsage.CheckWith(key.Name, limits); !ok {
+		h.metrics.KeyDenied.WithLabelValues("budget_" + string(reason)).Inc()
+		w.Header().Set("Retry-After", strconv.Itoa(int(h.keyUsage.RetryAfter().Seconds())))
+		http.Error(w, "daily budget exceeded for API key: "+string(reason), http.StatusTooManyRequests)
+		h.recordError(r, rc, http.StatusTooManyRequests, 0, "key budget exceeded: "+string(reason))
+		return false
+	}
+	return true
 }
 
 // readBody buffers the request body, enforcing the configured size cap. The body
@@ -595,15 +813,13 @@ func (h *Handler) acquireSlot(w http.ResponseWriter, r *http.Request, rc reqCtx)
 		h.metrics.QueueRejected.Inc()
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "proxy is at capacity, retry shortly", http.StatusServiceUnavailable)
-		h.recordError(rc.reqID, rc.sessionID, rc.endpoint, r, rc.start, rc.clientIP,
-			http.StatusServiceUnavailable, rc.reqBytes, 0, "concurrency queue full")
+		h.recordError(r, rc, http.StatusServiceUnavailable, 0, "concurrency queue full")
 		return nil, err
 
 	default:
 		// The client hung up while queued: nothing to write, but the abandoned
 		// request is still worth recording.
-		h.recordError(rc.reqID, rc.sessionID, rc.endpoint, r, rc.start, rc.clientIP,
-			StatusClientClosed, rc.reqBytes, 0, "client cancelled while queued: "+err.Error())
+		h.recordError(r, rc, StatusClientClosed, 0, "client cancelled while queued: "+err.Error())
 		return nil, err
 	}
 }
@@ -619,41 +835,91 @@ func (h *Handler) serveFromCache(w http.ResponseWriter, r *http.Request, rc reqC
 	}
 	w.Header().Set("X-Proxy-Cache", "hit")
 	w.WriteHeader(entry.Status)
-	h.completeNonStream(w, r, rc, entry.Status, entry.Body, "", true)
+	_, _ = w.Write(entry.Body)
+	h.completeNonStream(r, rc, entry.Status, entry.Body, int64(len(entry.Body)), "", true)
 }
 
 // forward sends the buffered request to an upstream, walking the pool's ordered
-// candidate list. It moves on to the next upstream when one cannot be reached,
-// when it answers 5xx, or when it answers 404 for a model another upstream is
-// known to serve.
-func (h *Handler) forward(r *http.Request, endpoint, model string, body []byte) (*http.Response, error) {
+// candidate list. It moves on to the next upstream when one cannot be reached or
+// times out before answering, when it answers 5xx, or when it answers 404 for a
+// model another upstream is known to serve.
+//
+// Each attempt runs under the proxy's idle and total timeouts (see attempt); the
+// returned response's body keeps enforcing them while it is read, and closing it
+// releases them. stream says whether the idle clock covers the header wait.
+func (h *Handler) forward(r *http.Request, endpoint, model string, body []byte, stream bool) (*http.Response, error) {
 	candidates := h.pool.Pick(model)
 	if len(candidates) == 0 {
 		return nil, errors.New("no upstreams configured")
 	}
 
+	// Model management (pull, create, push…) runs as long as it runs, often
+	// silently between status lines: the proxy does not second-guess it.
+	idle, total := h.idleTimeout, h.upstreamTimeout
+	if isManagementEndpoint(endpoint) {
+		idle, total = 0, 0
+	}
+
 	var lastErr error
 	for i, base := range candidates {
 		last := i == len(candidates)-1
+		a := newAttempt(r.Context(), idle, total, stream)
 
-		upReq, err := h.buildUpstreamRequest(r, base, endpoint, body)
+		upReq, err := h.buildUpstreamRequest(a.ctx, r, base, endpoint, body)
 		if err != nil {
+			a.done()
 			lastErr = err
 			continue
 		}
 
 		resp, err := h.httpClient.Do(upReq)
 		if err != nil {
+			timeout := a.timedOut()
+			a.done()
 			lastErr = err
+			// The client hung up (e.g. while a non-stream generation was still
+			// running). That says nothing about the upstream's health: counting it
+			// would let impatient clients trip the circuit on a healthy node, and
+			// retrying elsewhere would just fail the same way.
+			if r.Context().Err() != nil {
+				return nil, err
+			}
+			reason := "transport"
+			if timeout != nil {
+				lastErr = timeout
+				reason = "timeout"
+				phase := "headers"
+				if timeout.kind == "total" {
+					phase = "total"
+				}
+				h.metrics.UpstreamTimeouts.WithLabelValues(base.String(), phase).Inc()
+			}
 			h.pool.Failure(base)
 			if !last {
-				h.metrics.Retries.WithLabelValues("transport").Inc()
+				h.metrics.Retries.WithLabelValues(reason).Inc()
 				h.logger.Warn("upstream failed, trying next",
-					"upstream", base.String(), "error", err)
+					"upstream", base.String(), "error", lastErr)
 			}
 			continue
 		}
 		h.metrics.UpstreamRequests.WithLabelValues(base.String(), strconv.Itoa(resp.StatusCode)).Inc()
+
+		// Headers are in: from here on the idle clock measures gaps in the body.
+		a.arm()
+		upstreamURL := base.String()
+		resp.Body = &watchedBody{
+			ReadCloser: resp.Body,
+			a:          a,
+			onTimeout: func(t *upstreamTimeout) {
+				phase := "body"
+				if t.kind == "total" {
+					phase = "total"
+				}
+				h.metrics.UpstreamTimeouts.WithLabelValues(upstreamURL, phase).Inc()
+				h.logger.Warn("upstream timed out mid-response",
+					"upstream", upstreamURL, "error", t.Error())
+			},
+		}
 
 		if reason := h.retryReason(base, resp.StatusCode, model, r.Method); reason != "" && !last {
 			if reason == "status_5xx" {
@@ -674,20 +940,22 @@ func (h *Handler) forward(r *http.Request, endpoint, model string, body []byte) 
 }
 
 // buildUpstreamRequest clones the client request onto one upstream base URL.
-func (h *Handler) buildUpstreamRequest(r *http.Request, base *url.URL, endpoint string, body []byte) (*http.Request, error) {
+func (h *Handler) buildUpstreamRequest(ctx context.Context, r *http.Request, base *url.URL, endpoint string, body []byte) (*http.Request, error) {
 	up := *base
 	up.Path = strings.TrimRight(up.Path, "/") + endpoint
 	up.RawQuery = r.URL.RawQuery
 
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, up.String(), bytes.NewReader(body))
+	upReq, err := http.NewRequestWithContext(ctx, r.Method, up.String(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	for k, vals := range r.Header {
-		for _, v := range vals {
-			upReq.Header.Add(k, v)
-		}
-	}
+	upReq.Header = r.Header.Clone()
+	removeHopHeaders(upReq.Header)
+	// Let the transport negotiate compression itself: it then decompresses
+	// transparently, so the proxy always sees plain JSON/SSE it can parse and
+	// split into lines. A client-requested gzip stream would otherwise be
+	// unparseable and could be corrupted by line-based relaying.
+	upReq.Header.Del("Accept-Encoding")
 	// The body may have been rewritten (or simply re-read); let net/http set the
 	// length rather than trusting the client's header.
 	upReq.Header.Del("Content-Length")
@@ -755,17 +1023,27 @@ func injectStreamUsage(body []byte) []byte {
 	return out
 }
 
-// serveNonStream reads the full upstream response, stores it in the cache when
-// eligible, and hands it to completeNonStream.
+// serveNonStream relays the upstream response to the client as it arrives,
+// keeping a bounded copy for parsing and the cache, and hands it to
+// completeNonStream.
 func (h *Handler) serveNonStream(w http.ResponseWriter, resp *http.Response, r *http.Request, rc reqCtx) {
-	respBuf, err := io.ReadAll(resp.Body)
+	capture := &cappedBuffer{limit: captureLimit}
+	n, err := io.Copy(w, io.TeeReader(resp.Body, capture))
 	errMsg := ""
 	if err != nil {
-		errMsg = "read response: " + err.Error()
-		h.logger.Error("reading non-stream response", "request_id", rc.reqID, "error", err)
+		errMsg = "relay response: " + err.Error()
+		h.logger.Error("relaying non-stream response", "request_id", rc.reqID, "error", err)
 	}
 
-	if err == nil && rc.cacheKey != "" && cache.Cacheable(resp.StatusCode, resp.Header.Get("Content-Type")) {
+	respBuf := capture.buf.Bytes()
+	if capture.truncated {
+		h.logger.Warn("non-stream response too large to parse or cache",
+			"request_id", rc.reqID, "response_bytes", n, "limit", captureLimit)
+		respBuf = nil
+	}
+
+	if err == nil && !capture.truncated && rc.cacheKey != "" &&
+		cache.Cacheable(resp.StatusCode, resp.Header.Get("Content-Type")) {
 		h.cache.Put(rc.cacheKey, &cache.Entry{
 			Status: resp.StatusCode,
 			Header: resp.Header,
@@ -773,24 +1051,23 @@ func (h *Handler) serveNonStream(w http.ResponseWriter, resp *http.Response, r *
 		})
 	}
 
-	h.completeNonStream(w, r, rc, resp.StatusCode, respBuf, errMsg, false)
+	h.completeNonStream(r, rc, resp.StatusCode, respBuf, n, errMsg, false)
 }
 
-// completeNonStream writes a complete response body to the client (its headers
-// are already sent), extracts tokens and text from it, updates the metrics, and
-// records the request. It serves both a freshly proxied response and one replayed
-// from the cache.
+// completeNonStream extracts tokens and text from a complete response body
+// (already sent to the client), updates the metrics, and records the request. It
+// serves both a freshly proxied response and one replayed from the cache.
+// respBytes is what the client received; respBuf may be empty when that was too
+// large to keep.
 func (h *Handler) completeNonStream(
-	w http.ResponseWriter,
 	r *http.Request,
 	rc reqCtx,
 	status int,
 	respBuf []byte,
+	respBytes int64,
 	errMsg string,
 	cached bool,
 ) {
-	_, _ = w.Write(respBuf)
-
 	var promptTokens, completionTokens int64
 	var respText string
 	var hasTokens bool
@@ -812,7 +1089,7 @@ func (h *Handler) completeNonStream(
 	if !hasTokens && !cached {
 		h.logger.Warn("no token counts in non-stream response",
 			"request_id", rc.reqID, "endpoint", rc.endpoint, "model", rc.model,
-			"openai", rc.isOpenAI, "response_bytes", len(respBuf))
+			"openai", rc.isOpenAI, "response_bytes", respBytes)
 	}
 
 	var estimated bool
@@ -820,7 +1097,7 @@ func (h *Handler) completeNonStream(
 		rc, hasTokens, cached, promptTokens, completionTokens, respText)
 
 	duration := time.Since(rc.start)
-	h.metrics.BytesOut.WithLabelValues(rc.endpoint, rc.model, rc.streamLabel).Add(float64(len(respBuf)))
+	h.metrics.BytesOut.WithLabelValues(rc.endpoint, rc.model, rc.streamLabel).Add(float64(respBytes))
 	h.metrics.ReqTotal.WithLabelValues(rc.endpoint, rc.model, strconv.Itoa(status), rc.streamLabel).Inc()
 	h.metrics.ReqDuration.WithLabelValues(rc.endpoint, rc.model, rc.streamLabel).Observe(duration.Seconds())
 
@@ -828,6 +1105,7 @@ func (h *Handler) completeNonStream(
 	h.persistAndLog(db.RequestRecord{
 		RequestID:        rc.reqID,
 		SessionID:        rc.sessionID,
+		APIKey:           rc.apiKey,
 		Timestamp:        rc.start,
 		Endpoint:         rc.endpoint,
 		Method:           rc.method,
@@ -836,7 +1114,7 @@ func (h *Handler) completeNonStream(
 		StatusCode:       status,
 		DurationMS:       duration.Milliseconds(),
 		RequestBytes:     rc.reqBytes,
-		ResponseBytes:    int64(len(respBuf)),
+		ResponseBytes:    respBytes,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		TotalTokens:      promptTokens + completionTokens,
@@ -894,51 +1172,64 @@ func (h *Handler) applyTokens(
 	return promptTokens, completionTokens, false
 }
 
-// serveStream relays the upstream response line-by-line (preserving both NDJSON
-// and SSE framing), forwarding each line immediately, while accumulating text,
-// token counts, and time-to-first-token.
+// serveStream relays the upstream response byte-for-byte, flushing at every line
+// boundary (preserving both NDJSON and SSE framing), while accumulating text,
+// token counts, and time-to-first-token from each line.
 func (h *Handler) serveStream(w http.ResponseWriter, resp *http.Response, r *http.Request, rc reqCtx) {
 	flusher, canFlush := w.(http.Flusher)
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 1<<20), 1<<20) // up to 1 MB per line
+	reader := bufio.NewReaderSize(resp.Body, maxParseLine)
 
 	var totalBytes, promptTokens, completionTokens int64
 	var respBuilder strings.Builder
 	var firstTokenAt time.Time
 	errMsg := ""
+	// oversized is set while relaying the rest of a line too long to parse.
+	oversized := false
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		totalBytes += int64(len(line)) + 1 // +1 for the newline we re-add below
+	for {
+		chunk, readErr := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			totalBytes += int64(len(chunk))
+			if _, err := w.Write(chunk); err != nil {
+				errMsg = "write to client: " + err.Error()
+				break
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			oversized = true
+			continue
+		}
 
-		_, writeErr := w.Write(line)
-		_, _ = w.Write([]byte("\n"))
-		if writeErr != nil {
-			errMsg = "write to client: " + writeErr.Error()
+		// chunk is a complete line (or the unterminated tail at EOF), and is
+		// only valid until the next read: parse it now.
+		if !oversized && len(chunk) > 0 {
+			text, lpt, lct, hasTok := parseStreamLine(rc.isOpenAI, chunk)
+			if text != "" {
+				if firstTokenAt.IsZero() {
+					firstTokenAt = time.Now()
+				}
+				respBuilder.WriteString(text)
+			}
+			if hasTok {
+				if lpt > 0 {
+					promptTokens = lpt
+				}
+				if lct > 0 {
+					completionTokens = lct
+				}
+			}
+		}
+		oversized = false
+
+		if readErr != nil {
+			if readErr != io.EOF {
+				errMsg = "read stream: " + readErr.Error()
+			}
 			break
 		}
-		if canFlush {
-			flusher.Flush()
-		}
-
-		text, lpt, lct, hasTok := parseStreamLine(rc.isOpenAI, line)
-		if text != "" {
-			if firstTokenAt.IsZero() {
-				firstTokenAt = time.Now()
-			}
-			respBuilder.WriteString(text)
-		}
-		if hasTok {
-			if lpt > 0 {
-				promptTokens = lpt
-			}
-			if lct > 0 {
-				completionTokens = lct
-			}
-		}
-	}
-	if err := scanner.Err(); err != nil && errMsg == "" {
-		errMsg = "scan stream: " + err.Error()
 	}
 
 	var ttft time.Duration
@@ -961,6 +1252,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, resp *http.Response, r *htt
 	h.persistAndLog(db.RequestRecord{
 		RequestID:        rc.reqID,
 		SessionID:        rc.sessionID,
+		APIKey:           rc.apiKey,
 		Timestamp:        rc.start,
 		Endpoint:         rc.endpoint,
 		Method:           rc.method,
@@ -1105,11 +1397,13 @@ func (h *Handler) persistAndLog(rec db.RequestRecord) {
 	// A cache hit cost nothing upstream, so it is not charged to the budget.
 	if !rec.Cached {
 		h.budgets.Add(rec.SessionID, rec.TotalTokens, rec.Cost)
+		h.keyUsage.Add(rec.APIKey, rec.TotalTokens, rec.Cost)
 	}
 
 	h.logger.Info("request",
 		"request_id", rec.RequestID,
 		"session_id", rec.SessionID,
+		"api_key", rec.APIKey,
 		"endpoint", rec.Endpoint,
 		"method", rec.Method,
 		"model", rec.Model,
@@ -1162,66 +1456,91 @@ func (h *Handler) publishEvent(rec db.RequestRecord) {
 		ResponseText:     rec.ResponseText,
 		TokensEstimated:  rec.TokensEstimated,
 		Cached:           rec.Cached,
+		APIKey:           rec.APIKey,
 	}
 	if b, err := json.Marshal(row); err == nil {
 		h.events.Publish(b)
 	}
 }
 
-// recordError is a convenience helper for early-exit error paths.
-func (h *Handler) recordError(
-	reqID, sessionID, endpoint string,
-	r *http.Request,
-	start time.Time,
-	clientIP string,
-	statusCode int,
-	reqBytes, respBytes int64,
-	errMsg string,
-) {
-	duration := time.Since(start)
+// recordError is a convenience helper for early-exit error paths. Rows are
+// recorded under the unknown model, as they always were, so that refusals and
+// upstream failures do not pollute the per-model statistics.
+func (h *Handler) recordError(r *http.Request, rc reqCtx, statusCode int, respBytes int64, errMsg string) {
+	duration := time.Since(rc.start)
 	h.persistAndLog(db.RequestRecord{
-		RequestID:     reqID,
-		SessionID:     sessionID,
-		Timestamp:     start,
-		Endpoint:      endpoint,
+		RequestID:     rc.reqID,
+		SessionID:     rc.sessionID,
+		APIKey:        rc.apiKey,
+		Timestamp:     rc.start,
+		Endpoint:      rc.endpoint,
 		Method:        r.Method,
 		Model:         modelname.Unknown,
 		Stream:        false,
 		StatusCode:    statusCode,
 		DurationMS:    duration.Milliseconds(),
-		RequestBytes:  reqBytes,
+		RequestBytes:  rc.reqBytes,
 		ResponseBytes: respBytes,
 		ErrorMessage:  errMsg,
-		ClientIP:      clientIP,
+		ClientIP:      rc.clientIP,
 		UserAgent:     r.UserAgent(),
 	})
 }
 
 // extractSessionID returns the X-Session-ID header value, falling back to the
 // client IP address so that requests from the same host are grouped together.
-func extractSessionID(r *http.Request) string {
+func extractSessionID(r *http.Request, clientIP string) string {
 	if sid := r.Header.Get("X-Session-ID"); sid != "" {
 		return sid
 	}
-	return extractClientIP(r)
+	return clientIP
 }
 
-// extractClientIP strips the port from RemoteAddr and prefers X-Forwarded-For
-// when the request passes through a reverse proxy.
-func extractClientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		// May be a comma-separated list; take the first (original client).
-		parts := strings.SplitN(fwd, ",", 2)
-		return strings.TrimSpace(parts[0])
+// extractClientIP returns the address of the client. X-Forwarded-For and
+// X-Real-IP are only believed when the direct peer is a trusted proxy; the
+// forwarded chain is then walked right to left, skipping further trusted hops,
+// so a client cannot pick its own address by prepending a fake entry.
+func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
+	peer := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
 	}
-	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
+	if !isTrusted(peer, trusted) {
+		return peer
+	}
+
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for _, hop := range strings.Split(v, ",") {
+			if hop = strings.TrimSpace(hop); hop != "" {
+				hops = append(hops, hop)
+			}
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		if !isTrusted(hops[i], trusted) || i == 0 {
+			return hops[i]
+		}
+	}
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
 		return realIP
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return peer
+}
+
+// isTrusted reports whether addr falls inside one of the trusted prefixes.
+func isTrusted(addr string, trusted []netip.Prefix) bool {
+	ip, err := netip.ParseAddr(addr)
 	if err != nil {
-		return r.RemoteAddr
+		return false
 	}
-	return host
+	ip = ip.Unmap()
+	for _, p := range trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // newRequestID returns a random 32-char hex string suitable for use as a

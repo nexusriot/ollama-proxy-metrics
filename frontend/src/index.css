@@ -403,3 +403,46 @@ tbody td { padding: 9px 14px; white-space: nowrap; }
   color: var(--muted);
   margin-right: 2px;
 }
+
+/* Admin sign-in (shown when ADMIN_TOKEN is set) */
+.login-wrap {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.login-card {
+  width: 100%;
+  max-width: 360px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.login-card h1 { font-size: 18px; display: flex; align-items: center; gap: 8px; }
+.login-card p { color: var(--muted); font-size: 13px; }
+.login-card input {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 14px;
+  outline: none;
+}
+.login-card input:focus { border-color: var(--accent); }
+.login-card button {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.login-card button:disabled { opacity: .5; cursor: default; }
+.login-error { color: var(--red); font-size: 13px; }
