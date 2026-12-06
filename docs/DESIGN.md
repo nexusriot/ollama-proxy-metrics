@@ -1,7 +1,8 @@
 # Design — Ollama Proxy + Metrics
 
 This document explains *how* and *why* the system is built the way it is. For
-usage instructions see [README.md](README.md).
+usage see the [README](../README.md); for configuration see
+[CONFIGURING.md](CONFIGURING.md).
 
 ---
 
@@ -96,6 +97,20 @@ The default `docker-compose.yml` runs **two** services — `proxy` and `frontend
 an opt-in `prometheus` service (`--profile monitoring`) are also provided. The
 frontend container serves the compiled React bundle and reverse-proxies
 `/admin/api` and `/metrics` to the backend, so the browser only talks to `:3000`.
+
+#### Ports at a glance
+
+| Port  | Service    | Exposed by       | What it serves                                     |
+|-------|------------|------------------|----------------------------------------------------|
+| 8080  | proxy      | host ↔ container | Reverse proxy (`/api/*`, `/v1/*`), `/healthz`, `/readyz` |
+| 9091  | proxy      | compose network only | Admin listener (`ADMIN_LISTEN_ADDR`): REST API (`/admin/api/*`), `/metrics` — reached through the dashboard's nginx and by Prometheus, not published to the host |
+| 3000  | frontend   | host ↔ container | React metrics dashboard (nginx)                    |
+| 11434 | ollama     | host ↔ container | Ollama HTTP API — **external by default**; bundled service is commented out in `docker-compose.yml` (opt-in) |
+| 9090  | prometheus | host ↔ container | Prometheus UI — opt-in (`--profile monitoring`)    |
+| 3001  | grafana    | host ↔ container | Grafana w/ pre-provisioned dashboard — opt-in (`--profile monitoring`) |
+
+> **Rule of thumb:** point all your Ollama clients at **`:8080`** instead of `:11434`.
+> The proxy is 100% transparent — every request is forwarded unchanged.
 
 ---
 
@@ -213,7 +228,7 @@ fallback exists.
 
 ## 4. Data model
 
-A single denormalized `requests` table (see [README → SQLite schema](README.md#sqlite-schema)).
+A single denormalized `requests` table (see [§14 → SQLite schema](#sqlite-schema)).
 Design choices:
 
 - **One row per request**, written *after* the response finishes. There is no
@@ -363,6 +378,54 @@ requests list and CSV/JSON export share the same filter set. A 25s SSE heartbeat
 and proxies `/admin/api`; in dev, `vite` proxies `/admin/api` → `:8080`. The Go
 binary can also serve a prebuilt bundle directly via `-static`/`STATIC_DIR`.
 
+### Dashboard features
+
+Open **http://localhost:3000** after `docker compose up`.
+
+The header has a **↻ Refresh** button (re-fetches all tabs) and a **🗑 Clear stats**
+button that wipes every recorded request (calls `POST /admin/api/cleanup` after a
+confirmation prompt).
+
+#### Overview tab
+
+- Summary cards: total requests, prompt/completion/total tokens, **estimated cost**,
+  avg latency, unique sessions, error count
+- Daily bar chart: toggle between token usage, request counts, avg duration, **cost**;
+  configurable time window (7/14/30/90 days)
+- Top sessions quick-view
+
+#### Requests tab
+
+- Paginated table of every request, newest first, with a **cost** column
+- Filter by model, session ID, **free-text search** (prompt/response/endpoint),
+  and a **date range**; **✕ clear** resets all filters
+- **⚠ Errors only** narrows the table to failures — anything with an error
+  message or a 4xx/5xx status — and the **status chips** under the filters show
+  the full status-code distribution, each one clickable to isolate that code.
+  The chips keep counting the codes you filtered out, so you can always see what
+  you excluded
+- Rows served from the response cache carry a **cache** pill; token counts the
+  proxy estimated rather than read from the model are prefixed with **≈**
+- **⤓ CSV** button exports the current (filtered) view; **● Live** streams new
+  requests in real time via SSE (auto-pauses when you leave the tab). The live
+  tail honors the error and status filters too
+- Click a row to expand: the captured **prompt** and **response** text (each with
+  a **copy** button), plus request ID, client IP, method, **TTFT**,
+  **throughput (tok/s)**, cost, session, user-agent, token provenance, cache
+  status, and any error details
+
+#### Models tab
+
+- Per-model comparison: requests, prompt/completion/total tokens, avg duration,
+  **avg TTFT**, **tokens/sec**, cost, and error count
+- A horizontal bar chart ranks models by completion throughput
+
+#### Sessions tab
+
+- Per-session breakdown: request count, prompt/completion/total tokens, avg
+  duration, **cost**, first/last seen
+- Click a session row to jump to the Requests tab pre-filtered to that session
+
 ---
 
 ## 8. Key dependencies & why
@@ -407,41 +470,14 @@ at the cost of fewer features (fixed-window not token-bucket; size-only rotation
 ## 10. Configuration
 
 Everything is a flag with an env fallback (flag wins if set), resolved in
-`main.go`:
+`main.go`. Unset flags fall back to the env var, then to a compiled-in default;
+a few values are validated at startup (e.g. `ADMIN_TOKEN` must be ≥16 chars, and
+a non-empty `PRICING_PATH` that fails to load is fatal). Note the binary's
+default upstream (`http://127.0.0.1:11434`) differs from the image/compose
+default (`http://ollama:11434`).
 
-| Flag           | Env               | Default                   | Notes                          |
-|----------------|-------------------|---------------------------|--------------------------------|
-| `-listen`      | `LISTEN_ADDR`     | `:8080`                   |                                |
-| `-upstream`    | `OLLAMA_UPSTREAM` | `http://127.0.0.1:11434`  | Comma-separated → round-robin + failover. Binary default differs from the image default (`http://ollama:11434`). |
-| `-db`          | `DB_PATH`         | `/data/db.sqlite`         | Parent dir auto-created.       |
-| `-log`         | `LOG_PATH`        | `/data/logs/proxy.log`    | Empty → stdout only.           |
-| `-static`      | `STATIC_DIR`      | `` (info page)            | Serve a prebuilt frontend from Go. |
-| `-pricing`     | `PRICING_PATH`    | `` (no cost)              | JSON pricing table; a non-empty path that fails to load is fatal. |
-| `-rate-limit`  | `RATE_LIMIT_RPM`  | `0`                       | Per-session requests/min; 0 disables. |
-| `-admin-listen` | `ADMIN_LISTEN_ADDR` | `` (shared) | Separate listener for `/admin/api`, `/metrics`, static UI. |
-| `-admin-token` | `ADMIN_TOKEN` | `` (no auth) | Admin API token (≥16 chars). |
-| `-admin-session-ttl` | `ADMIN_SESSION_TTL` | `168h` | Dashboard sign-in lifetime. |
-| `-metrics-auth` | `METRICS_AUTH` | `false` | Require the admin token on `/metrics`. |
-| `-keys` | `KEYS_PATH` | `` (no keys) | API keys file; reloaded on `SIGHUP`. |
-| `-trusted-proxies` | `TRUSTED_PROXIES` | `127.0.0.0/8,::1/128` | Peers whose `X-Forwarded-For`/`X-Real-IP` are believed. |
-| `-admin-cors-origins` | `ADMIN_CORS_ORIGINS` | `` (same-origin) | Extra dashboard origins allowed to call `/admin/api`. |
-| `-log-max-mb`  | `LOG_MAX_MB`      | `50`                      | Rotate past this size; 0 disables rotation. |
-| `-log-backups` | `LOG_MAX_BACKUPS` | `5`                       | Rotated files retained.        |
-| `-max-body-mb` | `MAX_BODY_MB`     | `32`                      | Body cap; 0 disables.          |
-| `-max-concurrent` / `-max-queue` | `MAX_CONCURRENT` / `MAX_QUEUE` | `0` / `0` | Concurrency slots and queue depth. |
-| `-cache-ttl` / `-cache-max-mb` | `CACHE_TTL` / `CACHE_MAX_MB` | `0` / `64` | Response cache; a zero TTL disables it. |
-| `-budget-tokens` / `-budget-cost` | `BUDGET_TOKENS_PER_DAY` / `BUDGET_COST_PER_DAY` | `0` / `0` | Per-session daily ceilings. |
-| `-normalize-models` | `NORMALIZE_MODELS` | `true`               | Record `llama3` as `llama3:latest`. |
-| `-model-aliases` | `MODEL_ALIASES`  | `` (none)                 | `alias=target,…`.              |
-| `-normalize-backfill` | `NORMALIZE_BACKFILL` | `false`         | One-shot rewrite of historical rows. |
-| `-inject-usage` | `INJECT_USAGE`   | `true`                    | Set `stream_options.include_usage` on `/v1` streams. |
-| `-estimate-tokens` | `ESTIMATE_TOKENS` | `false`                | Estimate tokens when none are reported. |
-| `-retry-5xx`   | `RETRY_5XX`       | `true`                    | Retry a 5xx on the next upstream. |
-| `-upstream-idle-timeout` | `UPSTREAM_IDLE_TIMEOUT` | `5m` | Max silence from an upstream (streams: incl. header wait); 0 disables. |
-| `-upstream-timeout` | `UPSTREAM_TIMEOUT` | `0` (off) | Hard cap on one upstream exchange. |
-| `-upstream-poll` | `UPSTREAM_POLL` | `30s`                     | Inventory poll; 0 disables routing. |
-| `-circuit-failures` / `-circuit-cooldown` | `CIRCUIT_FAILURES` / `CIRCUIT_COOLDOWN` | `3` / `30s` | Circuit-breaker trip and recovery. |
-| `-shutdown-grace` | `SHUTDOWN_GRACE` | `30s`                   | Time in-flight requests get on SIGTERM. |
+The full option table and per-feature guides live in
+**[CONFIGURING.md](CONFIGURING.md)**.
 
 ---
 
@@ -610,6 +646,270 @@ Remaining gap: the NDJSON-when-`stream:false` native fallback and the OpenAI
 embeddings path still lack dedicated cases, and the frontend has no tests at all.
 
 ```bash
-go test -race ./...    # all green; see README for per-package invocations
+go test -race ./...    # all green; see §15 for per-package invocations
 go vet ./...           # clean
+```
+
+---
+
+## 14. Reference
+
+### REST API
+
+All endpoints return JSON. The API is same-origin by default (the bundled dashboard
+reaches it through nginx or the Vite dev proxy); set `ADMIN_CORS_ORIGINS` to allow
+another dashboard origin. Cross-site `POST`s (e.g. a forged `cleanup`) are refused.
+
+| Method | Path                  | Description                          |
+|--------|-----------------------|--------------------------------------|
+| GET    | `/admin/api/summary`  | Overall aggregate statistics         |
+| GET    | `/admin/api/requests` | Paginated request list               |
+| GET    | `/admin/api/daily`    | Per-day aggregates                   |
+| GET    | `/admin/api/sessions` | Per-session aggregates               |
+| GET    | `/admin/api/models`   | Distinct model names seen            |
+| GET    | `/admin/api/model-stats` | Per-model aggregates (tokens, TTFT, tok/s, cost) |
+| GET    | `/admin/api/status-counts` | Status-code distribution for the current filters (the dashboard's error facet) |
+| GET    | `/admin/api/budgets`  | Configured daily ceilings and today's per-session usage |
+| GET    | `/admin/api/pricing`  | The configured pricing table         |
+| GET    | `/admin/api/export`   | Download requests as CSV (default) or JSON (`?format=json`) |
+| GET    | `/admin/api/stream`   | Server-Sent Events stream of new requests (live tail) |
+| POST   | `/admin/api/cleanup`  | **Delete all** recorded requests (`DELETE` + `VACUUM`) |
+
+Also: `GET /admin/api/keys` (API keys, their limits and today's usage — never the
+secrets), and `GET /admin/api/session`, `POST /admin/api/login`, `POST /admin/api/logout`
+for the dashboard sign-in (see [CONFIGURING → Admin authentication](CONFIGURING.md#admin-authentication)).
+
+> ⚠️ Unless `ADMIN_TOKEN` is set the admin API is unauthenticated, and `cleanup`
+> deletes everything. Set a token, or keep the admin listener off untrusted
+> networks. See [§11](#11-security--privacy).
+
+#### Query parameters
+
+**`/admin/api/requests`**
+
+| Param     | Default | Description                      |
+|-----------|---------|----------------------------------|
+| `limit`   | 50      | Rows per page (max 500)          |
+| `offset`  | 0       | Pagination offset                |
+| `model`   | —       | Filter by exact model name       |
+| `session` | —       | Filter by session ID             |
+| `q`       | —       | Case-insensitive substring across endpoint/model/session/prompt/response |
+| `since`   | —       | Inclusive lower bound on timestamp (RFC3339) |
+| `until`   | —       | Inclusive upper bound on timestamp (RFC3339) |
+| `status`  | —       | Exact HTTP status code                       |
+| `errors`  | `false` | `true` keeps only failures: an error message **or** a 4xx/5xx status |
+
+**`/admin/api/daily`**
+
+| Param  | Default | Description          |
+|--------|---------|----------------------|
+| `days` | 30      | Look-back window     |
+
+**`/admin/api/sessions`**
+
+| Param   | Default | Description          |
+|---------|---------|----------------------|
+| `limit` | 50      | Max sessions to return|
+
+**`/admin/api/export`** — accepts `format` (`csv` | `json`), plus the same
+`model` / `session` / `q` / `since` / `until` / `status` / `errors` filters as
+`/requests`.
+
+**`/admin/api/status-counts`** — accepts the same filters, but ignores `status`
+and `errors`: a facet has to keep showing the codes you filtered out.
+
+### SQLite schema
+
+```sql
+CREATE TABLE requests (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id        TEXT    NOT NULL UNIQUE,   -- random hex UUID
+    session_id        TEXT    NOT NULL DEFAULT '',
+    timestamp         TEXT    NOT NULL,          -- RFC3339Nano UTC
+    endpoint          TEXT    NOT NULL,          -- e.g. /api/generate
+    method            TEXT    NOT NULL DEFAULT 'POST',
+    model             TEXT    NOT NULL DEFAULT '',
+    stream            INTEGER NOT NULL DEFAULT 0,
+    status_code       INTEGER NOT NULL DEFAULT 0,
+    duration_ms       BIGINT  NOT NULL DEFAULT 0,
+    ttft_ms           BIGINT  NOT NULL DEFAULT 0,   -- time to first token (streaming)
+    request_bytes     BIGINT  NOT NULL DEFAULT 0,
+    response_bytes    BIGINT  NOT NULL DEFAULT 0,
+    prompt_tokens     BIGINT  NOT NULL DEFAULT 0,
+    completion_tokens BIGINT  NOT NULL DEFAULT 0,
+    total_tokens      BIGINT  NOT NULL DEFAULT 0,
+    cost              REAL    NOT NULL DEFAULT 0,   -- estimated cost from pricing table
+    error_message     TEXT    NOT NULL DEFAULT '',
+    client_ip         TEXT    NOT NULL DEFAULT '',
+    user_agent        TEXT    NOT NULL DEFAULT '',
+    prompt_text       TEXT    NOT NULL DEFAULT '',   -- captured prompt / last user message / embed input
+    response_text     TEXT    NOT NULL DEFAULT '',   -- captured assistant response (concatenated across stream chunks)
+    tokens_estimated  INTEGER NOT NULL DEFAULT 0,    -- 1 when the counts were estimated, not reported
+    cached            INTEGER NOT NULL DEFAULT 0     -- 1 when served from the response cache
+);
+
+-- Indexes
+CREATE INDEX idx_requests_timestamp  ON requests(timestamp);
+CREATE INDEX idx_requests_session_id ON requests(session_id);
+CREATE INDEX idx_requests_model      ON requests(model);
+CREATE INDEX idx_requests_date       ON requests(substr(timestamp,1,10));
+CREATE INDEX idx_requests_status     ON requests(status_code);
+```
+
+All token columns are `BIGINT` to support arbitrarily large cumulative counts.
+The `ttft_ms`, `cost`, `prompt_text`, `response_text`, `tokens_estimated`, and
+`cached` columns are added idempotently via `ALTER TABLE` on startup, so older
+databases migrate forward automatically.
+
+> **Privacy:** full prompt and response text is stored in plaintext in the
+> SQLite DB. If that is undesirable, see [§11](#11-security--privacy).
+
+### Prometheus metrics
+
+```
+ollama_proxy_requests_total{endpoint,model,status,stream}
+ollama_proxy_request_duration_seconds{endpoint,model,stream}
+ollama_proxy_time_to_first_token_seconds{endpoint,model}     # streaming only
+ollama_proxy_request_bytes_in_total{endpoint,model,stream}
+ollama_proxy_response_bytes_out_total{endpoint,model,stream}
+ollama_proxy_prompt_tokens_total{endpoint,model}
+ollama_proxy_completion_tokens_total{endpoint,model}
+ollama_proxy_cost_total{model}                               # needs a pricing table
+ollama_proxy_rate_limited_total                              # 429s from rate limiting
+ollama_proxy_estimated_tokens_total{endpoint,model,kind}     # kind=prompt|completion
+ollama_proxy_budget_denied_total{reason}                     # reason=tokens_per_day|cost_per_day
+ollama_proxy_inflight_requests                               # requests being proxied right now
+ollama_proxy_queue_wait_seconds                              # wait for a concurrency slot
+ollama_proxy_queue_rejected_total                            # 503s from a full queue
+ollama_proxy_cache_hits_total{endpoint,model}
+ollama_proxy_cache_misses_total{endpoint,model}
+ollama_proxy_cache_saved_tokens_total{endpoint,model}        # tokens not regenerated
+ollama_proxy_cache_entries / ollama_proxy_cache_bytes        # only when the cache is on
+ollama_proxy_upstream_up{upstream}                           # 1 = answered its last poll
+ollama_proxy_upstream_requests_total{upstream,status}
+ollama_proxy_upstream_retries_total{reason}                  # transport|timeout|status_5xx|model_not_found
+ollama_proxy_upstream_timeouts_total{upstream,phase}         # headers|body|total
+```
+
+Estimated tokens are deliberately **kept out of** `prompt_tokens_total` and
+`completion_tokens_total`, which stay sourced from the model's own eval stats.
+Cache hits likewise do not add to the token or cost counters — they add to
+`cache_saved_tokens_total` instead, so `cost_total` keeps meaning "spent".
+
+A pre-built Grafana dashboard wired to these metrics ships in
+[`grafana/dashboards/ollama-proxy.json`](../grafana/dashboards/ollama-proxy.json) —
+see [CONFIGURING → Monitoring](CONFIGURING.md#monitoring-with-prometheus--grafana).
+
+### JSON log format
+
+Each request emits one JSON line to stdout **and** to `LOG_PATH`:
+
+```json
+{
+  "time":              "2026-04-15T10:23:45.123Z",
+  "level":             "INFO",
+  "msg":               "request",
+  "request_id":        "a3f1b2c4...",
+  "session_id":        "127.0.0.1",
+  "endpoint":          "/api/generate",
+  "method":            "POST",
+  "model":             "llama3",
+  "stream":            false,
+  "status_code":       200,
+  "duration_ms":       1240,
+  "ttft_ms":           180,
+  "request_bytes":     312,
+  "response_bytes":    4096,
+  "prompt_tokens":     25,
+  "completion_tokens": 180,
+  "total_tokens":      205,
+  "cost":              0.0,
+  "tokens_estimated":  false,
+  "cached":            false,
+  "client_ip":         "127.0.0.1",
+  "user_agent":        "curl/8.7.1",
+  "error":             ""
+}
+```
+
+Prompt and response *text* are persisted to SQLite only — never written to the log.
+
+Parse with `jq`:
+
+```bash
+tail -f ./data/logs/proxy.log | jq '{model, total_tokens, duration_ms}'
+```
+
+---
+
+## 15. Development
+
+### Running tests
+
+```bash
+go test ./...                    # all packages
+go test ./internal/db/...  -v    # DB layer
+go test ./internal/proxy/... -v  # proxy handler
+go test ./internal/api/... -v    # REST API
+```
+
+### Frontend development
+
+```bash
+cd frontend
+npm install
+npm run dev      # http://localhost:5173 (proxies /admin/api → :8080)
+```
+
+Start the backend separately:
+
+```bash
+go run ./cmd/ollama-proxy-metrics/ \
+  -db /tmp/dev.sqlite -log /tmp/proxy.log \
+  -upstream http://127.0.0.1:11434
+```
+
+### Project layout
+
+```
+.
+├── cmd/ollama-proxy-metrics/
+│   └── main.go               # entry point: flags, logger, mux wiring
+├── internal/
+│   ├── db/                   # SQLite store: schema, migrations, queries
+│   ├── proxy/                # reverse-proxy handler (native + OpenAI), metrics
+│   ├── api/                  # REST API handlers (incl. export + SSE stream)
+│   ├── pricing/             # per-model cost table + cost calculation
+│   ├── events/              # in-process broker for the live (SSE) tail
+│   ├── ratelimit/           # per-session fixed-window limiter
+│   ├── keys/                # API keys file: identities, per-key limits, reload
+│   ├── adminauth/           # admin token + signed session cookie
+│   └── logging/             # size-based rotating log writer
+├── frontend/                 # Vite + React + TypeScript + Recharts
+│   ├── src/
+│   │   ├── App.tsx
+│   │   ├── api.ts            # typed API client
+│   │   ├── format.ts        # shared cost/number/duration formatters
+│   │   └── components/
+│   │       ├── SummaryCards.tsx
+│   │       ├── DailyChart.tsx
+│   │       ├── RequestsTable.tsx
+│   │       ├── ModelsTable.tsx
+│   │       ├── SessionsTable.tsx
+│   │       ├── KeysTable.tsx
+│   │       └── AuthGate.tsx     # sign-in form when ADMIN_TOKEN is set
+│   ├── package.json
+│   └── vite.config.ts
+├── grafana/                  # provisioned datasource + dashboard JSON
+├── pricing.example.json      # sample cost table (copy + set PRICING_PATH)
+├── keys.example.json         # sample API keys file (copy + set KEYS_PATH)
+├── Dockerfile                # backend (CGO-free static binary)
+├── Dockerfile.frontend       # node build → nginx
+├── nginx.conf                # proxies /admin/api (+ SSE) → backend
+├── docker-compose.yml
+├── prometheus.yml
+├── docs/
+│   ├── DESIGN.md             # architecture, design rationale, reference
+│   └── CONFIGURING.md        # detailed configuration guide
+└── README.md
 ```
